@@ -621,7 +621,7 @@ Four commands are handled by this adapter locally; they never reach your Hermes 
 | Command | What it does |
 |---|---|
 | `/new` | Reset this chat's conversation binding. Your next message starts fresh. |
-| `/retry` | Resend the last user message in this chat through the agent. |
+| `/retry` | Resend the last ordinary message in this chat through the agent. Never a command: right after one it resends nothing and says so. |
 | `/status` | Show connection health. Tidy mode keeps pairing, cursor, and approval details in the event card payload. |
 | `/quiet on|off` | Select tidy or everything mode for this agent. With no argument, report the current style. |
 

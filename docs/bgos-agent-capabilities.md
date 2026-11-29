@@ -169,7 +169,7 @@ Two kinds:
 
 **Bridge-local** (handled by the adapter, not forwarded to the agent):
 - `/new`, reset this chat's conversation binding; next message starts fresh
-- `/retry`, re-send the user's last message through the agent
+- `/retry`, re-send the user's last ordinary message through the agent (never a command; right after one it resends nothing)
 - `/status`, show adapter health
 - `/quiet on|off`, change this agent's chat style; no argument reports the current style
 
@@ -548,7 +548,7 @@ Hermes agents learn about BGOS via a `PLATFORM_HINTS` entry in `agent/prompt_bui
 - **Long-message splitting**, auto-chunked at ~10K chars with `(i/N)` continuation suffixes; buttons + reply-to attach to chunk 1 only.
 - **`format_message` MDv2 escape stripping**, Telegram-tuned prompt-emitted escapes (`\,` `\!` `\.` etc.) cleaned; CommonMark escapes (`\*` `\_` `\[` `\(`) preserved.
 - **`send_multiple_images`**, up to 10 images into a single multi-file POST.
-- **Adaptive inbound text batching**, rapid plain-text messages coalesce; adaptive flush window (≤0.24s short / ≤0.4s mid / 1.0s for ≥4KB chunks / 0.6s default). Slash commands and file-bearing messages bypass. `last_user_text_by_chat` gets the merged text so `/retry` replays the full input.
+- **Adaptive inbound text batching**, rapid plain-text messages coalesce; adaptive flush window (≤0.24s short / ≤0.4s mid / 1.0s for ≥4KB chunks / 0.6s default). Slash commands and file-bearing messages bypass. `last_user_text_by_chat` gets the merged text so `/retry` replays the full input; a batch whose merged text or any fragment may be a command empties it instead.
 - **Quiet mode (chat style)**, `tidy` is the default. The classifier accepts only narrow gateway shapes, so ordinary prose remains chat text.
   - **Robot talk**, otherwise unclassified plain-text JSON call dumps and compact call-syntax lines append to the per-turn `tool_progress` card as completed generic rows instead of assistant chat text, creating the card when needed. Bare `(×N)` dedup tails are suppressed but do not create rows of their own. If the latest suppressed text is not cleared by a later visible send, a fail-safe finalizes any active card and promotes the text's first 2,000 characters to a `standard` assistant message after about 5 seconds, marking longer text `[truncated]`, so the chat cannot end silent.
   - **Gateway failures**, when `send()` receives a plain-text reply with no buttons or media whose first nonblank line begins `❌` or `⚠️`, it posts `messageType="agent_error"`; `text` is up to 200 characters of that line with the leading failure symbol removed and `eventMeta.payload.details` retains the full text passed into the quiet classifier. The same shape seen only in a streaming `edit_message()` becomes an error row in the progress card and remains eligible for fail-safe promotion.

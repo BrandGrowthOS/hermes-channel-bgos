@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
 class StateStore:
     assistant_route: dict[int, str] = field(default_factory=dict)
     last_user_text_by_chat: dict[int, str] = field(default_factory=dict)
+    # Chats whose last inbound row was a command: /retry resends nothing
+    # then and says why. Cleared by /new and by the next ordinary message.
+    last_was_command_by_chat: set[int] = field(default_factory=set)
     conversation_by_chat: dict[int, str] = field(default_factory=dict)
     # Keyed per agent in a chat, (chat id, agent): BGOSAdapter._lane.
     last_assistant_message_by_chat: dict[tuple[int, int | None], int] = field(default_factory=dict)
@@ -46,6 +49,7 @@ class StateStore:
     # If the same side-thread message later arrives by WS or REST backfill, the
     # adapter advances the cursor but suppresses dispatch to avoid ping-pong.
     consumed_peer_wait_replies: list[dict] = field(default_factory=list)
+    assistant_name: dict[int, str] = field(default_factory=dict)
 
     def record_inbound_chat(
         self, chat_id: int, session_handle: str | None = None
@@ -67,14 +71,34 @@ class StateStore:
     def session_handle_for_chat(self, chat_id: int) -> str | None:
         return self.session_handle_by_chat.get(chat_id)
 
-    def set_route(self, assistant_id: int, route: str) -> None:
+    def set_route(self, assistant_id: int, route: str, name: str | None = None) -> None:
         self.assistant_route[assistant_id] = route
+        self.set_name(assistant_id, name)
+
+    def set_name(self, assistant_id: int, name: str | None) -> None:
+        if isinstance(name, str) and name.strip():
+            self.assistant_name[assistant_id] = name.strip()
+        else:
+            self.assistant_name.pop(assistant_id, None)
 
     def get_route(self, assistant_id: int) -> str | None:
         return self.assistant_route.get(assistant_id)
 
     def remove_assistant(self, assistant_id: int) -> None:
         self.assistant_route.pop(assistant_id, None)
+        self.assistant_name.pop(assistant_id, None)
 
     def reset_conversation(self, chat_id: int) -> None:
         self.conversation_by_chat.pop(chat_id, None)
+        self.last_was_command_by_chat.discard(chat_id)
+
+    def remember_retry_text(self, chat_id: int, text: str) -> None:
+        """The last ordinary message of the chat, the one /retry resends."""
+        self.last_user_text_by_chat[chat_id] = text
+        self.last_was_command_by_chat.discard(chat_id)
+
+    def forget_retry_text_for_command(self, chat_id: int) -> None:
+        """A command was sent: /retry resends nothing until the next
+        ordinary message, not even the message before the command."""
+        self.last_user_text_by_chat.pop(chat_id, None)
+        self.last_was_command_by_chat.add(chat_id)

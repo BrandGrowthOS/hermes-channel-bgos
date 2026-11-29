@@ -51,8 +51,13 @@ from .bgos_api import BgosApi, BgosApiError, NOT_MODIFIED
 from .bgos_ws import BgosWs
 from .commands_sync import (
     BRIDGE_LOCAL_COMMANDS,
+    CommandWord,
     build_manifest,
     fetch_hermes_native_commands,
+    may_be_command,
+    parse_command_word,
+    parse_typed_command,
+    protected_alias_target,
 )
 from .agents import enumerate_agents_from_env
 from .hermes_profiles import (
@@ -848,13 +853,6 @@ _INBOUND_CAMEL_ALIASES: dict[str, str] = {
 }
 
 
-# ANOTHER AGENT'S GROUP ROW (0.32.3). The words the server's framing uses for
-# it (group-context.ts: "<name>, an agent seated here and not a person, wrote
-# the message below."); when they are already in the text nothing is added.
-_SERVER_AGENT_FRAMING = (
-    ", an agent seated here and not a person, wrote the message below."
-)
-
 # Chat kinds that seat several agents; a reply there names its own agent.
 _SEATED_CHAT_KINDS = frozenset({"room", "channel"})
 
@@ -893,9 +891,7 @@ def _speaking_as(chat_id: Any, assistant_id: Any):
 
 
 def room_agent_provenance_line(sender_assistant_id: int | None) -> str:
-    """The line put in front of another agent's row when the server's own
-    framing is missing (a roster it could not read, an older backend): the
-    agent must never read another agent's words as its owner's."""
+    """Identify the writer before displaying another agent's message."""
     who = (
         f"another agent (assistant {sender_assistant_id})"
         if sender_assistant_id is not None
@@ -918,24 +914,15 @@ def _room_agent_body(text: str) -> str:
     (group-context.ts withDispatchPreamble), and it frames an empty body too.
     The preamble starts with its header and has no blank line in it (each
     name is printed on one line, backlog lines are indented), so the first
-    blank line ends it. That holds when the room could not be read too, and
-    then no line names the writer. Other text is cut after the framing
-    sentence, and unframed text is its own body."""
+    blank line ends it. Outside that preamble the whole text is the body."""
     if text.startswith(_SERVER_FRAMING_HEADER):
         end = text.find("\n\n")
         return text[end + 2:] if end >= 0 else text
-    at = text.find(_SERVER_AGENT_FRAMING)
-    if at < 0:
-        return text
-    rest = text[at + len(_SERVER_AGENT_FRAMING):]
-    gap = rest.find("\n\n")
-    return rest[gap + 2:] if gap >= 0 else rest
+    return text
 
 
 def frame_room_agent_text(text: str, sender_assistant_id: int | None) -> str:
     """The agent visible text of another agent's row."""
-    if _SERVER_AGENT_FRAMING in (text or ""):
-        return text
     return f"{room_agent_provenance_line(sender_assistant_id)}\n{text or ''}"
 
 
@@ -1451,6 +1438,12 @@ def _send_result(*, message_id: int | None) -> SendResult:
         return SendResult(ok=True, message_id=mid)  # type: ignore[call-arg]
 
 log = logging.getLogger(__name__)
+
+# What the bridge's /retry answers right after a command, which it never
+# sends again.
+RETRY_NOT_A_COMMAND = (
+    "Retry only resends ordinary messages. Send the command again to run it."
+)
 
 
 def _daemon_env() -> dict[str, str]:
@@ -2276,7 +2269,7 @@ class BGOSAdapter(BasePlatformAdapter):
                     entry,
                 )
                 continue
-            self._state.set_route(assistant_id, entry["agent_route"])
+            self._state.set_route(assistant_id, entry["agent_route"], entry.get("name"))
 
         self._ws = BgosWs(
             self._config,
@@ -2484,22 +2477,27 @@ class BGOSAdapter(BasePlatformAdapter):
                 self.pairing_user_id = me.get("user_id") or me.get("userId")
 
             new_routes: dict[int, str] = {}
+            new_names: dict[int, Any] = {}
             for entry in me.get("assistants", []):
                 aid = entry.get("assistant_id", entry.get("id"))
                 route = entry.get("agent_route")
                 if aid is None or route is None:
                     continue
                 new_routes[aid] = route
+                new_names[aid] = entry.get("name")
 
             old_ids = set(self._state.assistant_route.keys())
             new_ids = set(new_routes.keys())
+            # A known binding takes its current name and keeps its route.
+            for aid in old_ids & new_ids:
+                self._state.set_name(aid, new_names[aid])
             added = sorted(new_ids - old_ids)
             removed = sorted(old_ids - new_ids)
             if not added and not removed:
                 return False
 
             for aid in added:
-                self._state.set_route(aid, new_routes[aid])
+                self._state.set_route(aid, new_routes[aid], new_names[aid])
             # Pin each new agent's own cursor now, not at the next poll start:
             # until it has one it follows the shared head.
             self._cursors.since(self._known_assistant_ids())
@@ -6521,6 +6519,8 @@ class BGOSAdapter(BasePlatformAdapter):
         # Claude Code plugin's rule). Dropped HERE, before the loop guards
         # below are re-armed: the agent's own words are not a new message.
         from_room_agent = data.get("sender_type") == "room_agent"
+        plain_text = False
+        path_row = False
         if from_room_agent:
             author = _positive_int_or_none(data.get("sender_assistant_id"))
             if author is None or aid_int is None or author == aid_int:
@@ -6528,6 +6528,32 @@ class BGOSAdapter(BasePlatformAdapter):
                     "dropping room_agent row message_id=%s: the agent's own, "
                     "or its author is unknown",
                     msg_id,
+                )
+                return
+        else:
+            command_name = data.get("command_name")
+            recipient = self._state.assistant_name.get(assistant_id)
+            names = self._other_agent_names(assistant_id)
+            picked = data.get("message_type") == "slash_command"
+            named = parse_command_word(command_name, recipient, names)
+            typed = parse_typed_command(data.get("text"), recipient, names, picked=picked)
+            # A command picked from the menu under a clean name is read from
+            # that name, whatever its text holds.
+            if (
+                picked
+                and named.name
+                and named.handling == "local"
+                and typed.handling in ("text", "path")
+            ):
+                typed = CommandWord()
+            handling = (named.handling, typed.handling)
+            plain_text = "text" in handling or "path" in handling
+            # A path is an ordinary message; a marked command word is not.
+            path_row = plain_text and "text" not in handling
+            if not plain_text and "other" in handling:
+                log.info(
+                    "skipping a command addressed to another recipient "
+                    "message_id=%s assistant_id=%s", msg_id, assistant_id,
                 )
                 return
 
@@ -6591,14 +6617,51 @@ class BGOSAdapter(BasePlatformAdapter):
 
         # Bridge-local intercept (Task 9): slash_command messages whose
         # command name is in BRIDGE_LOCAL_COMMANDS are handled by the adapter.
-        if data.get("message_type") == "slash_command":
-            command_name = (data.get("command_name") or "").lower()
-            if command_name in BRIDGE_LOCAL_COMMANDS:
-                await self._handle_bridge_local(command_name, data)
+        if not from_room_agent and not plain_text:
+            picked = named.name if data.get("message_type") == "slash_command" else None
+            if picked in BRIDGE_LOCAL_COMMANDS or typed.name == "retry":
+                command = picked if picked in BRIDGE_LOCAL_COMMANDS else "retry"
+                if command != "retry" and inbound_chat_id is not None:
+                    self._forget_retry_text_for_command(inbound_chat_id)
+                await self._handle_bridge_local(command, data)
                 return
+
+            # The poll envelope's user_id may identify the pairing. Use the
+            # writer carried by the poll row or the live sender block.
+            sender = data.get("sender")
+            writer = sender.get("userId") if isinstance(sender, dict) else data.get("sender_user_id")
+            unattributed = not writer
+            if data.get("sender_type") not in (None, "user") or data.get("humanPrincipal") is False:
+                writer = None
+                unattributed = False
+            notice = self._alias_owner_notice(writer, typed.name, named.name)
+            if notice:
+                if not unattributed:
+                    await self._post_alias_notice(inbound_chat_id, notice)
+                    return
+                plain_text = True
+        if plain_text:
+            batchable = False
+            body = data.get("text") or f"/{command_name} {data.get('command_args') or ''}".rstrip()
+            data = {
+                **data,
+                "text": f"[Message text]\n{body}",
+                "message_type": "standard",
+                "command_name": None,
+                "command_args": None,
+            }
 
         event = MessageEvent.from_ws(data, agent_route=route)
         tag_anchor: int | None = None
+        if plain_text:
+            # This row goes in at once: words still waiting in the batch
+            # were sent before it and go first.
+            batch_key = (event.chat_id, getattr(event, "assistant_id", None))
+            pending_task = self._pending_text_tasks.get(batch_key)
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+            if batch_key in self._pending_text_batches:
+                await self._flush_text_batch(batch_key, 0)
         if from_room_agent:
             # The tag skips the batch: a person's words still waiting in it
             # go first, in order (second review).
@@ -6679,15 +6742,14 @@ class BGOSAdapter(BasePlatformAdapter):
             self._enqueue_text_batch(event=event, text=agent_visible_text)
             return
 
-        # Keep the retry cache populated so the /retry bridge-local can
-        # resend the last user text in this chat. Use the agent-visible text
-        # so attachment context replays on /retry.
-        if (
-            agent_visible_text
-            and event.message_type != "slash_command"
-            and not from_room_agent
-        ):
-            self._state.last_user_text_by_chat[event.chat_id] = agent_visible_text
+        # Classify the original row, then retain attachment context for retry.
+        if not from_room_agent:
+            if not path_row and (
+                plain_text or may_be_command(event.text, event.message_type, event.command_name)
+            ):
+                self._forget_retry_text_for_command(event.chat_id)
+            elif agent_visible_text:
+                self._state.remember_retry_text(event.chat_id, agent_visible_text)
 
         # Hermes's handle_message expects a gateway-native MessageEvent with
         # a SessionSource `source` attribute (BasePlatformAdapter inspects
@@ -6803,6 +6865,9 @@ class BGOSAdapter(BasePlatformAdapter):
             event.message_type == "standard"
             and bool(event.text)
             and not event.files
+            # Dispatch a command immediately when no text batch is waiting.
+            and (not may_be_command(event.text, event.message_type, event.command_name)
+                 or (event.chat_id, event.assistant_id) in self._pending_text_batches)
         )
 
     def _enqueue_text_batch(
@@ -6830,6 +6895,11 @@ class BGOSAdapter(BasePlatformAdapter):
         else:
             batch["texts"].append(text)
             batch["event"] = event  # latest message_id / user_id wins
+        # Any fragment that may be a command makes the whole batch one, for
+        # the retry cache (this batch is among those the call marks); the
+        # flush judges the merged text too.
+        if may_be_command(event.text, event.message_type, event.command_name):
+            self._forget_retry_text_for_command(event.chat_id)
         log.debug(
             "bgos batch.enqueue chat=%d msg=%d fragments_now=%d "
             "last_chunk_len=%d total_len=%d",
@@ -6903,9 +6973,16 @@ class BGOSAdapter(BasePlatformAdapter):
                 )
                 return
 
-        # Update the retry cache with the merged text so /retry replays
-        # the full message rather than just the last fragment.
-        self._state.last_user_text_by_chat[event.chat_id] = merged
+        # Cache the complete batch only when its fragments and joined text are ordinary messages.
+        if not batch.get("command"):
+            if may_be_command(merged):
+                self._forget_retry_text_for_command(event.chat_id)
+            else:
+                self._state.remember_retry_text(event.chat_id, merged)
+        # Preserve the original word boundary if joining fragments would
+        # dispatch a command word nobody sent as such.
+        if len(batch["texts"]) > 1 and parse_typed_command(merged) != parse_typed_command(batch["texts"][0]):
+            merged = "\n".join(batch["texts"])
         batch_assistant_id = self._int_or_none(getattr(event, "assistant_id", None))
         # Now dispatch through the same gateway-event wrapping path as the
         # synchronous case. Wrap in try/except so a downstream handle_message
@@ -6949,6 +7026,18 @@ class BGOSAdapter(BasePlatformAdapter):
                 event.chat_id, event.message_id,
             )
 
+    def _forget_retry_text_for_command(self, chat_id: int) -> None:
+        """A command just arrived in this chat: /retry resends nothing
+        until the next ordinary message. The retry text is kept per chat
+        and a batch per agent in the chat, so every batch waiting in the
+        chat right now is marked: it holds words sent before the command
+        (or the command itself) and must not refill the cache behind it
+        when it flushes."""
+        self._state.forget_retry_text_for_command(chat_id)
+        for chat_key, pending in self._pending_text_batches.items():
+            if chat_key[0] == chat_id:
+                pending["command"] = True
+
     async def _handle_bridge_local(self, command: str, data: dict) -> None:
         """Handle bridge-local slash commands without a Hermes round trip."""
         chat_id = data.get("chat_id")
@@ -6966,10 +7055,19 @@ class BGOSAdapter(BasePlatformAdapter):
             )
         elif command == "retry":
             last = self._state.last_user_text_by_chat.get(chat_id)
+            # The read is guarded too: a cached text that may be a command
+            # is never replayed, however it got there.
+            if last and may_be_command(last, "standard", None):
+                self._forget_retry_text_for_command(chat_id)
+                last = None
             if not last:
                 await self._api.post_message(
                     chat_id=chat_id,
-                    text="Nothing to retry yet — send a message first.",
+                    text=(
+                        RETRY_NOT_A_COMMAND
+                        if chat_id in self._state.last_was_command_by_chat
+                        else "Nothing to retry yet. Send a message first."
+                    ),
                     sender="assistant",
                     message_type="standard",
                 )
@@ -7103,6 +7201,32 @@ class BGOSAdapter(BasePlatformAdapter):
                 message_type="standard",
             )
 
+    def _other_agent_names(self, assistant_id: Any) -> tuple[str, ...]:
+        """The names of the pairing's other agents, for an addressed command."""
+        return tuple(
+            name for aid, name in self._state.assistant_name.items() if aid != assistant_id
+        )
+
+    def _alias_owner_notice(
+        self, writer: str | None, typed: str | None, picked: str | None = None,
+    ) -> str | None:
+        if self.pairing_user_id and writer == self.pairing_user_id:
+            return None
+        for word in (picked, typed):
+            target = protected_alias_target(word)
+            if target:
+                option = "speed" if target == "fast" else "model and effort"
+                return (f"Only the owner of this agent can use /{word}. "
+                        f"If you may change its {option}, send /{target} instead.")
+        return None
+
+    async def _post_alias_notice(self, chat_id: int | None, notice: str) -> None:
+        if chat_id is not None:
+            self._forget_retry_text_for_command(chat_id)
+            await self._api.post_message(
+                chat_id=chat_id, sender="assistant", message_type="standard", text=notice,
+            )
+
     async def sync_commands_for(self, assistant_id: int) -> None:
         """Build the merged manifest (Hermes native + bridge-locals) and PUT
         it to BGOS. Fails open — logs but doesn't raise so a catalog hiccup
@@ -7114,9 +7238,22 @@ class BGOSAdapter(BasePlatformAdapter):
         try:
             native = fetch_hermes_native_commands(route)
             manifest = build_manifest(native)
-            await self._api.put_commands(
-                assistant_id=assistant_id, commands=manifest,
-            )
+            try:
+                await self._api.put_commands(assistant_id=assistant_id, commands=manifest)
+            except BgosApiError as exc:
+                # Older catalogs explicitly reject this field. Their display
+                # marker still carries the complete target.
+                errors = exc.body.get("message") if isinstance(exc.body, dict) else None
+                if isinstance(errors, str):
+                    errors = [errors]
+                field_rejected = isinstance(errors, list) and errors and all(
+                    isinstance(msg, str) and msg.endswith("property alias_for should not exist")
+                    for msg in errors
+                )
+                if exc.status != 400 or not field_rejected or not any("alias_for" in row for row in manifest):
+                    raise
+                legacy = [{k: v for k, v in row.items() if k != "alias_for"} for row in manifest]
+                await self._api.put_commands(assistant_id=assistant_id, commands=legacy)
         except Exception:
             log.exception(
                 "command manifest sync failed for assistant_id=%d (route=%s)",
@@ -7482,6 +7619,30 @@ class BGOSAdapter(BasePlatformAdapter):
                 self._state.addressed_assistant_id_by_chat[click_chat_id] = (
                     addressed_assistant_id
                 )
+
+        typed = parse_typed_command(
+            text,
+            self._state.assistant_name.get(assistant_id),
+            self._other_agent_names(assistant_id),
+        )
+        if typed.handling == "other":
+            log.info(
+                "skipping a command addressed to another recipient "
+                "message_id=%s assistant_id=%s", message_id, assistant_id,
+            )
+            return
+        if typed.handling in ("text", "path"):
+            text = f"[Message text]\n{text}"
+        if typed.name == "retry":
+            await self._handle_bridge_local("retry", _normalize_inbound_payload(data))
+            return
+        writer = user_id if data.get("humanPrincipal") is not False else None
+        notice = self._alias_owner_notice(writer, typed.name)
+        if notice:
+            await self._post_alias_notice(click_chat_id, notice)
+            return
+        if click_chat_id is not None and (typed.name or typed.handling == "text"):
+            self._forget_retry_text_for_command(click_chat_id)
 
         # Wrap into a gateway-native MessageEvent when Hermes is installed.
         if _GatewayMessageEvent is not None and _GatewayMessageType is not None:
