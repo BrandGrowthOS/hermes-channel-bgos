@@ -10,6 +10,7 @@ for one-shot a2a smoke tests.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Callable
 
@@ -125,6 +126,8 @@ class BgosApi:
         params: Any = None,
         require_pairing: bool = True,
         assistant_id: int | None = None,
+        sign: Callable[[httpx.Request], dict[str, str]] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         # Diagnostic visibility (enabled via BGOS_DEBUG=1): one DEBUG line
         # per outbound HTTP call so operators can correlate streaming
@@ -145,13 +148,16 @@ class BgosApi:
                 "bgos_api.request method=%s path=%s body_len=%d",
                 method, path, body_len,
             )
-        resp = await self._client.request(
-            method,
-            path,
-            json=json,
-            params=params,
-            headers=self._headers(require_pairing=require_pairing, assistant_id=assistant_id),
-        )
+        headers = self._headers(require_pairing=require_pairing, assistant_id=assistant_id)
+        if sign is None:
+            resp = await self._client.request(method, path, json=json, params=params, headers=headers)
+        else:
+            if json is None:
+                headers.pop("Content-Type")
+            request = self._client.build_request(method, path, json=json, params=params, headers=headers, timeout=timeout)
+            request.headers.update(sign(request))
+            async with asyncio.timeout(timeout):
+                resp = await self._client.send(request, follow_redirects=False)
         if require_pairing:
             self._note_auth_status(resp.status_code)
         if log.isEnabledFor(logging.DEBUG):
@@ -159,6 +165,8 @@ class BgosApi:
                 "bgos_api.response method=%s path=%s status=%d resp_len=%d",
                 method, path, resp.status_code, len(resp.content or b""),
             )
+        if sign is not None and resp.status_code < 400 and not resp.is_success:
+            resp.raise_for_status()
         if resp.status_code >= 400:
             body: Any
             code: str | None = None
@@ -179,7 +187,7 @@ class BgosApi:
             # the backend's error body (truncated 500 chars) and the
             # request body's top-level KEYS only (values omitted so user-
             # visible content stays out of logs).
-            if log.isEnabledFor(logging.DEBUG):
+            if sign is None and log.isEnabledFor(logging.DEBUG):
                 req_keys = (
                     sorted(json.keys()) if isinstance(json, dict) else None
                 )
@@ -190,9 +198,18 @@ class BgosApi:
                     str(body)[:500],
                 )
             raise BgosApiError(resp.status_code, code, body)
-        if not resp.content:
+        if not resp.content and sign is None:
             return None
         return resp.json()
+
+    async def connected_app_request(
+        self, assistant_id: int, route: str, args: dict,
+        sign: Callable[[httpx.Request], dict[str, str]],
+    ) -> Any:
+        path = f"/api/v1/app-connections/agents/{assistant_id}/{route}"
+        if route == "execute":
+            return await self._request("POST", path, json=args, assistant_id=assistant_id, sign=sign, timeout=135)
+        return await self._request("GET", path, params=args, assistant_id=assistant_id, sign=sign, timeout=30)
 
     async def _conditional_get(
         self,

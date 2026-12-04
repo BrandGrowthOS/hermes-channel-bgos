@@ -98,6 +98,7 @@ Backend dependencies still in flight: `DELETE /api/v1/messages/{id}` (for stream
 - [Peer-to-peer test/setup checklist](#peer-to-peer-testsetup-checklist)
 - [Bridge-local slash commands](#bridge-local-slash-commands)
 - [Approvals](#approvals)
+- [Connected apps](#connected-apps)
 - [Troubleshooting](#troubleshooting)
 - [Architecture](#architecture)
 - [Running the tests](#running-the-tests)
@@ -645,6 +646,27 @@ The adapter has a 15-second hard budget to post the approval bubble; if BGOS is 
 Each card answers only the request it shows. On hermes-agent v0.22.6 and later the gateway passes the request id with every card, and a tap resolves that request (with `tools.approval.resolve_gateway_approval_card` on v0.23.0 and later, with `resolve_gateway_approval(..., request_id=...)` on v0.22.6 and v0.22.7). A tap on a card whose request already settled (timed out, answered with a typed `/approve`) approves nothing, the bubble reads "Approval expired", and a newer request stays pending. A tap is also bound to the BGOS message its card was posted as, so a card left over from before a gateway restart or an adapter rebuild never answers a newer card that reuses its id. On an older Hermes, which sends no request id, a tap resolves the oldest pending request of the session as before.
 
 ---
+
+## Connected apps
+
+The owner chooses which apps each agent can use. In the owner's private chat,
+`apps_list` shows the granted connections and their status. `apps_tools` lists
+actions and their input schemas. It accepts optional `app`, `search` and
+`cursor` fields. Pass the returned `nextCursor` as `cursor` to read another page.
+
+`apps_run` takes the `connectionId` from the list, the `tool` name from the
+catalog and an `arguments` object. Use `{}` for an action with no inputs.
+Reads run directly. For a change, the owner gets an approval card. While it is
+pending, nothing has run yet. Wait for the same call to finish. If it times
+out or the result is uncertain, do not submit it again automatically. BGOS
+records every action attempt.
+
+The gateway uses its existing pairing and a signing identity for the addressed
+agent. Store the JSON returned by the owner's BGOS signing key provisioning
+in the pairing profile's `secrets/bgos-signing-<assistantId>.json`. Keep this
+file readable only by the gateway account (mode `0600` on Unix). It contains
+the agent's `keyId` and `privateKey`. A missing identity is reported before an
+app request is sent.
 
 ## Troubleshooting
 
