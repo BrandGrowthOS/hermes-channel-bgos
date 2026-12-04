@@ -80,6 +80,7 @@ from .peer_marker import (
     plan_request as plan_peer_request,
 )
 from .config import BgosConfig, choose_pairing_token, redact_token
+from .connected_apps import AppTurn, app_owner_from_inbound, app_turn
 from .cursors import AgentCursors, BACKEND_PAGE_SIZE
 from .doctor import run_checks
 from .missions_bridge import MissionLane, classify_goal_line
@@ -1041,11 +1042,14 @@ class MessageEvent:
     # envelope needs a user. None on a person's row.
     sender_type: str | None = None
     sender_assistant_id: int | None = None
+    app_owner_id: str | None = None
+    app_prompt: tuple[str, tuple, tuple] | None = None
 
     @classmethod
     def from_ws(cls, data: dict, *, agent_route: str) -> "MessageEvent":
         return cls(
             platform="bgos",
+            app_owner_id=app_owner_from_inbound(data),
             chat_id=data["chat_id"],
             message_id=data["message_id"],
             user_id=data.get("user_id", ""),
@@ -3074,8 +3078,33 @@ class BGOSAdapter(BasePlatformAdapter):
         another agent's turn. An event that names no single agent keeps the
         speaker it was handed over with."""
         chat_key, speaker = self._event_speaker(event)
+        row = getattr(event, "raw_message", None) or event
+        if isinstance(row, MessageEvent) and row.app_owner_id:
+            row.app_prompt = self._app_prompt(event)
         with _speaking_as(chat_key, speaker):
             await super().handle_message(event)
+
+    @staticmethod
+    def _app_prompt(event: Any) -> tuple[str, tuple, tuple]:
+        # A busy gateway may append another sender's text or media to a
+        # queued event while retaining the original row as its raw_message.
+        return (event.text, tuple(getattr(event, "media_urls", ()) or ()),
+                tuple(getattr(event, "media_types", ()) or ()))
+
+    async def _process_message_background(self, event: Any, session_key: str) -> None:
+        # Queued turns can start in the preceding turn's task context.
+        # Bind authority to the row the gateway actually handed to its worker.
+        row = getattr(event, "raw_message", None) or event
+        turn = None
+        if (isinstance(row, MessageEvent) and row.app_owner_id
+            and row.app_owner_id == self.pairing_user_id
+            and row.app_prompt == self._app_prompt(event)):
+            turn = AppTurn(self._config, row.assistant_id, self._hermes_home / "secrets")
+        token = app_turn.set(turn)
+        try:
+            await super()._process_message_background(event, session_key)
+        finally:
+            app_turn.reset(token)
 
     def _event_speaker(self, event: Any) -> tuple[int | None, int | None]:
         """(chat id, agent) a turn's event names, either None if unknown."""
@@ -6829,6 +6858,8 @@ class BGOSAdapter(BasePlatformAdapter):
             self._pending_text_batches[chat_key] = batch
         else:
             batch["texts"].append(text)
+            if batch["event"].app_owner_id != event.app_owner_id:
+                event.app_owner_id = None
             batch["event"] = event  # latest message_id / user_id wins
         log.debug(
             "bgos batch.enqueue chat=%d msg=%d fragments_now=%d "

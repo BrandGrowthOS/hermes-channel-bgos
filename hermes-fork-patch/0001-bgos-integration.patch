@@ -6,10 +6,10 @@ Subject: [PATCH] feat: add BGOS as a channel platform (via hermes-channel-bgos
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 ---
- agent/prompt_builder.py    | 27 +++++++++++++++++++++++++++
+ agent/prompt_builder.py    | 90 +++++++++++++++++++++++++++++++++++++++++++++
  cron/scheduler.py          |  4 +++-
  gateway/config.py          | 35 +++++++++++++++++++++++++++++++++++
- gateway/platforms/bgos.py  |  6 ++++++
+ gateway/platforms/bgos.py  |  8 ++++++++
  gateway/run.py             |  7 +++++++
  hermes_cli/gateway.py      | 24 ++++++++++++++++++++++++
  hermes_cli/platforms.py    |  1 +
@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
  tools/cronjob_tools.py     |  2 +-
  tools/send_message_tool.py |  1 +
  toolsets.py                |  8 +++++++-
- 11 files changed, 113 insertions(+), 3 deletions(-)
+ 11 files changed, 178 insertions(+), 3 deletions(-)
  create mode 100644 gateway/platforms/bgos.py
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
@@ -205,15 +205,17 @@ index 67ebf734..a8336d92 100644
      if idle_minutes:
 diff --git a/gateway/platforms/bgos.py b/gateway/platforms/bgos.py
 new file mode 100644
-index 00000000..82446107
+index 00000000..9b0aec4c
 --- /dev/null
 +++ b/gateway/platforms/bgos.py
-@@ -0,0 +1,6 @@
-+"""BGOS channel adapter — thin shim. Real logic lives in the
-+hermes-channel-bgos pip package (install separately).
-+"""
-+from hermes_channel_bgos.bgos_adapter import BGOSAdapter
+@@ -0,0 +1,8 @@
++"""BGOS platform and tools for the fork's gateway."""
++from tools.registry import registry
 +
++from hermes_channel_bgos.bgos_adapter import BGOSAdapter
++from hermes_channel_bgos.connected_apps import register_connected_apps
++
++register_connected_apps(registry.register)
 +__all__ = ["BGOSAdapter"]
 diff --git a/gateway/run.py b/gateway/run.py
 index dcee18e5..36a86d04 100644
@@ -339,7 +341,7 @@ index 19da4f55..a8c561e2 100644
      platform = platform_map.get(platform_name)
      if not platform:
 diff --git a/toolsets.py b/toolsets.py
-index f1dc7fca..7c6eba87 100644
+index f1dc7fca..a83e260e 100644
 --- a/toolsets.py
 +++ b/toolsets.py
 @@ -407,10 +407,16 @@ TOOLSETS = {
@@ -348,7 +350,7 @@ index f1dc7fca..7c6eba87 100644
  
 +    "hermes-bgos": {
 +        "description": "BGOS bot toolset - interact with Hermes via the BGOS (Brand GrowthOS) chat app",
-+        "tools": _HERMES_CORE_TOOLS,
++        "tools": _HERMES_CORE_TOOLS + ["apps_list", "apps_tools", "apps_run"],
 +        "includes": []
 +    },
 +

@@ -10,6 +10,7 @@ Mirrors the upstream `ntfy` plugin's registration surface.
 from __future__ import annotations
 
 from hermes_channel_bgos.bgos_adapter import BGOSAdapter, _DEFAULT_MAX_MESSAGE_LENGTH
+from hermes_channel_bgos.connected_apps import register_connected_apps
 from hermes_channel_bgos.plugin import (
     BGOS_PLATFORM_HINT,
     env_enablement,
@@ -61,3 +62,5 @@ def register(ctx) -> None:
         platform_hint=resolve_platform_hint(),
     )
     register_skill_hooks(ctx)
+    if hasattr(ctx, "register_tool"):
+        register_connected_apps(ctx.register_tool)

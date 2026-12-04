@@ -45,6 +45,10 @@ class BasePlatformAdapter:
         """Called by the adapter for non-approval button callbacks."""
         pass
 
+    async def _process_message_background(self, event: Any, session_key: str) -> None:
+        """Process the specific event the gateway took from its queue."""
+        pass
+
     async def edit_message(  # noqa: D401
         self,
         chat_id: Any,
