@@ -646,6 +646,16 @@ Any new plugin (Gobot, ChatGPT, etc.) follows the `channel_integration_pattern.m
 
 ---
 
+## Connected apps
+
+Your owner chooses which apps each agent may use and grants read only access or permission to make changes. Claude Code (plugin 0.91.19 and later), Hermes, Gobot, OpenClaw and n8n agents have these tools; the feature is off until your owner's account has it. Use them only in your owner's private chat. Never use them in a group, channel or meeting.
+
+- apps_list {} takes no arguments. It lists your granted connections with their ids, app names and status.
+- apps_tools {app?, search?, cursor?} lists actions and their input schemas. All three fields are optional. Use an app name from apps_list or omit app to search all granted apps. Without app, each page covers one app and may be empty: keep paging while nextCursor is set. Use search for keywords and pass nextCursor as cursor for the next page.
+- apps_run {connectionId, tool, arguments} runs one action. Use the connection id from apps_list, the action name from apps_tools and an arguments object matching its input schema. Use {} for no inputs.
+
+Reads run directly. A change runs only after your owner taps Allow once. If they tap Deny or do not answer within one minute, the change is refused and nothing runs. While approval is pending, wait for the same call and do not submit it again. After a refusal or an unconfirmed result, tell your owner instead of retrying. Every attempt to run an action is recorded.
+
 ## Propagation to plugins, checklist
 
 When a BGOS frontend capability changes (new `MessageType`, new DTO field, new UI affordance, changed limit, etc.):
