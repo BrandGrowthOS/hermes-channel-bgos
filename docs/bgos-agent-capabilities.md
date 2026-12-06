@@ -119,10 +119,10 @@ BGOS renders five media kinds natively:
 
 | Kind | MIME examples | Cap | UI |
 |---|---|---|---|
-| Image | JPEG, PNG, GIF, WebP, SVG, BMP, TIFF | 10 MB | Tappable thumbnail; tap opens fullscreen viewer |
+| Image | JPEG, PNG, GIF, WebP, BMP, TIFF | 10 MB | Tappable thumbnail; tap opens fullscreen viewer |
 | Video | MP4, WebM, MOV, AVI, MKV | 100 MB | Plays inline |
-| Audio / voice | OGG, MP3, M4A, AAC, WAV, OPUS, FLAC | 25 MB | Voice bubble with scrubber |
-| Document | PDF, TXT, CSV, DOC/DOCX, XLS/XLSX, PPT/PPTX, JSON, YAML/YML, ZIP | 25 MB | Download card with filename + type emoji (📄, 🎵, 🎬) |
+| Audio / voice | OGG, MP3, M4A, AAC, WAV, OPUS, FLAC, CAF | 25 MB | Voice bubble with scrubber |
+| Document | BGOS refuses executable files, installers, disk images, shortcuts and executable add-ons. Python (.py), shell (.sh), JavaScript modules (.mjs) and macro-enabled Office files are accepted as downloads. | 25 MB | Download card with filename + type emoji (📄, 🎵, 🎬). Only supported raster images, video, audio and PDF open inline. Markdown (.md) downloads as an octet-stream attachment. |
 
 **Audio in an .mp4 container:** voice/audio captures often arrive tagged `video/mp4` (an .mp4 container that holds audio only). The backend reclassifies these as audio (so they render as the voice bubble, not a video tile) when the file is audio-only, detected by an audio-only extension (.m4a, .mp3, .aac, .ogg, .wav, .opus) OR an intrinsic-media signal (a duration present with no width/height). A real .mp4 video (width/height present) stays video. To make audio render correctly, send an audio-only extension or include the duration with no dimensions; a bare `.mp4` with no metadata is treated as video.
 

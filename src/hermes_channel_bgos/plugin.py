@@ -387,7 +387,7 @@ To deliver an image/video/audio/document, include `MEDIA:/absolute/path/to/file`
 - Images — PNG, JPG, WebP, GIF. Displayed as a tappable thumbnail; tap opens fullscreen viewer.
 - Video — MP4, WebM, MOV. Plays inline.
 - Audio / voice: OGG, MP3, M4A. Renders as a voice bubble with scrubber. Replies are spoken automatically per the `/voice` chat mode (`off`, `on`, `tts`) and arrive as voice bubbles with the text underneath.
-- Documents — PDF, TXT, DOCX, XLSX, ZIP, etc. Shows as a download card with filename.
+- Documents: BGOS refuses executable files, installers, disk images, shortcuts and executable add-ons. Python (.py), shell (.sh), JavaScript modules (.mjs) and macro-enabled Office files are accepted as downloads. Only supported raster images, video, audio and PDF open inline.
 25 MB per file cap. You can mix normal text and multiple MEDIA: lines in one reply.
 
 ## Receiving files from the user
