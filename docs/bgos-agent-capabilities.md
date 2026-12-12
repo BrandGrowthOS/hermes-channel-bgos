@@ -494,9 +494,9 @@ X-API-Key: <owner's key>            # n8n / scripts
 
 ---
 
-### 20. Missions
+### 20. Missions (durable, honest progress)
 
-Follow the owner's order (where none is set, the slot). Work these top first. Move to the next only when every open goal above is waiting on somebody. A paused mission counts as waiting; skip it. Even on a Keep working wake, check the missions above the named one first. Use each mission's own id. The resync list is sorted by the owner's order within each chat. If the list is incomplete, check the full order before choosing a mission. The choices on a 409 response follow the same order. Older servers may omit the order fields. Keep id order then. The mission field on /active shows the one that moved last. It may differ from the top mission.
+Follow the owner's order for the open missions in this chat. Where no order is set, use the slot. Break ties by slot, then id. Work these top first. Move to the next only when every open goal above is waiting on somebody. A paused mission counts as waiting; skip it. Even on a Keep working wake, check the missions above the named one first. Use each mission's own id. The resync list is sorted by the owner's order within each chat. If the list is cut short, still start at the top. Lower missions in this chat may be missing. The choices on a 409 response follow the same order. Older servers may omit the order fields. Keep id order then. The mission field on /active shows the one that moved last. It may differ from the top mission.
 
 ### 26. Agent Browser (your default browser)
 
