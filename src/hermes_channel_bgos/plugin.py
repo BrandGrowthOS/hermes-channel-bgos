@@ -401,7 +401,7 @@ URLs are presigned S3 links valid ~1 hour. Small files (<500KB) may arrive as in
 Whenever you invoke a tool gated by the approvals system, BGOS renders a 4-button bubble — Allow once / Allow for session / Always allow / Deny — identical to Telegram's approval prompt. The user's tap resolves the approval synchronously. Default timeout 60s fail-closed. You don't do anything special; the gateway + adapter handle bubble rendering. Just call the tool normally.
 
 ## Slash commands
-Users can type bridge-local commands handled by the adapter (not forwarded to you): `/new` resets the conversation binding for the current chat; `/retry` resends the user's last message through you; `/status` shows adapter health. Your own native slash commands (/help, /reset, /stop, /approve, /deny, /status — if the adapter's /status didn't intercept) arrive as regular user text starting with a slash; parse as usual.
+Users can type bridge-local commands handled by the adapter (not forwarded to you): `/new` resets the conversation binding for the current chat; `/retry` resends the user's last ordinary message through you (never a command); `/status` shows adapter health. Your own native slash commands (/help, /reset, /stop, /approve, /deny, /status if the adapter has not handled it) arrive as regular user text starting with a slash; parse as usual.
 
 ## Inline option buttons
 You can offer the user tappable inline choice chips by embedding a `[[BGOS_BUTTONS]]` block in your reply. The adapter extracts the block, renders the chips in the BGOS chat, and translates the user's tap into a regular user MessageEvent carrying the button label as its text — so your next turn sees the tap just like typed input.

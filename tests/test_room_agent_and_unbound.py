@@ -100,11 +100,11 @@ async def test_the_event_carries_the_marker_from_a_poll_row():
     assert got[0].sender_assistant_id == 42
 
 
-async def test_the_server_framing_is_kept_as_is():
+async def test_the_server_framing_is_preserved_below_the_sender_line():
     adapter = _adapter()
     got = _capture(adapter)
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
-    assert got[0].text == SERVER_FRAMED
+    assert got[0].text == f"{room_agent_provenance_line(42)}\n{SERVER_FRAMED}"
 
 
 async def test_the_adapter_says_another_agent_wrote_it_when_the_framing_is_missing():
@@ -143,7 +143,7 @@ async def test_it_is_never_batched_with_a_persons_words():
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
     await asyncio.sleep(0.15)
     texts = [e.text for e in got]
-    assert SERVER_FRAMED in texts
+    assert f"{room_agent_provenance_line(42)}\n{SERVER_FRAMED}" in texts
     assert "hi all" in texts
     assert len(got) == 2
 
@@ -401,7 +401,7 @@ async def test_a_tag_does_not_overtake_a_persons_pending_words():
         "message_type": "standard",
     })
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
-    assert [e.text for e in got] == ["hi all", SERVER_FRAMED]
+    assert [e.text for e in got] == ["hi all", f"{room_agent_provenance_line(42)}\n{SERVER_FRAMED}"]
 
 
 async def test_an_error_card_does_not_use_up_the_anchor(monkeypatch):

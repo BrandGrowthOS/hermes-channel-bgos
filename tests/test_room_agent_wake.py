@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from hermes_channel_bgos.bgos_adapter import BGOSAdapter
+from hermes_channel_bgos.bgos_adapter import BGOSAdapter, room_agent_provenance_line
 from hermes_channel_bgos.config import BgosConfig
 
 
@@ -281,7 +281,7 @@ async def test_an_agents_row_the_poll_read_before_its_text_wakes_the_agent_once_
                    **_room_agent(OTHER_ASSISTANT_ID))
     await _deliver(adapter, "push", "room", text=text, **_room_agent(OTHER_ASSISTANT_ID))
     await _deliver(adapter, "poll", "room", text=text, **_room_agent(OTHER_ASSISTANT_ID))
-    assert [event.text for event in got] == [text]
+    assert [event.text for event in got] == [f"{room_agent_provenance_line(OTHER_ASSISTANT_ID)}\n{text}"]
 
 
 async def test_an_agents_empty_row_still_moves_the_agents_cursor_past_it():
@@ -299,7 +299,7 @@ async def test_an_agents_empty_row_still_moves_the_agents_cursor_past_it():
     "@Mockbot can you check the build?\n\nThe log is attached.",
     f"@Mockbot the server writes:\n\n{FRAMING_SENTENCE}",
 ], ids=["plain", "quotes_the_framing"])
-async def test_another_agents_message_in_the_servers_framing_wakes_the_agent_with_the_text_unchanged(
+async def test_another_agents_message_keeps_the_server_text_below_the_sender_line(
     lane, chat_kind, body, shape,
 ):
     text = _server_framed(body, **FRAMING_SHAPES[shape])
@@ -307,7 +307,7 @@ async def test_another_agents_message_in_the_servers_framing_wakes_the_agent_wit
     got = _capture(adapter)
     await _deliver(adapter, lane, chat_kind, text=text, **_room_agent(OTHER_ASSISTANT_ID))
     assert len(got) == 1
-    assert got[0].text == text
+    assert got[0].text == f"{room_agent_provenance_line(OTHER_ASSISTANT_ID)}\n{text}"
 
 
 @pytest.mark.parametrize("chat_kind", CHAT_KINDS)
