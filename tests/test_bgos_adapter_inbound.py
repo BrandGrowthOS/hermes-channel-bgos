@@ -270,6 +270,130 @@ async def test_inbound_preserves_scheduled_wake_event_metadata(metadata_key):
     assert handled[0].event_meta == event_meta
 
 
+class _GatewayEventWithOrigin(GatewayMessageEvent):
+    """Hermes 1.0 exposes methods, with no turn_origin constructor argument."""
+
+    _origin: str | None = None
+
+    def set_turn_origin(self, origin: str) -> None:
+        self._origin = origin
+
+    def turn_origin(self) -> str | None:
+        return self._origin
+
+
+@pytest.fixture
+def origin_adapter(monkeypatch):
+    adapter = _make_gateway_adapter(monkeypatch)
+    monkeypatch.setattr(bgos_adapter_module, "_GatewayMessageEvent", _GatewayEventWithOrigin)
+    return adapter
+
+
+def _scheduled_wake():
+    return {
+        "assistantId": 7, "chatId": 11, "messageId": 101, "userId": "owner",
+        "text": "Run the nightly review", "messageType": "event",
+        "eventMeta": {"source": "scheduler", "payload": {"scheduledTaskId": 432}},
+    }
+
+
+async def test_scheduled_wake_turn_origin_on_push(origin_adapter):
+    received = _capture_gateway_messages(origin_adapter)
+    origin_adapter._state.last_user_text_by_chat[11] = "Previous owner message"
+    row = _scheduled_wake()
+    await origin_adapter._handle_inbound(row)
+
+    event, = received
+    assert event.turn_origin() == "kanban_wake"
+    assert event.internal is False
+    assert event.text == row["text"]
+    assert event.raw_message.event_meta == row["eventMeta"]
+    assert origin_adapter._state.last_user_text_by_chat[11] == "Previous owner message"
+
+
+async def test_scheduled_wake_turn_origin_on_poll(origin_adapter, monkeypatch):
+    received = _capture_gateway_messages(origin_adapter)
+
+    async def fetch(since):
+        return {"messages": [{
+            "assistant_id": 7, "chat_id": 11, "id": 101,
+            "text": "Run the nightly review", "message_type": "event",
+            "event_meta": {"payload": {"scheduledTaskId": 432}},
+        }]}
+
+    monkeypatch.setattr(origin_adapter._api, "fetch_inbound_since", fetch)
+    await origin_adapter._run_backfill(100)
+    event, = received
+    assert event.turn_origin() == "kanban_wake"
+    assert event.internal is True
+
+
+async def test_scheduled_wake_stays_separate_from_owner_text(origin_adapter):
+    received = _capture_gateway_messages(origin_adapter)
+    origin_adapter._text_batch_window = 0
+    row = _scheduled_wake()
+    del row["messageType"]
+    await origin_adapter._handle_inbound(row)
+    await origin_adapter._handle_inbound({
+        "assistantId": 7, "chatId": 11, "messageId": 102, "userId": "owner",
+        "text": "Hello",
+    })
+    await asyncio.gather(*origin_adapter._pending_text_tasks.values())
+    assert [(e.text, e.turn_origin()) for e in received] == [
+        (row["text"], "kanban_wake"), ("Hello", None),
+    ]
+
+
+async def test_scheduled_wake_turn_origin_with_direct_payload(origin_adapter):
+    received = _capture_gateway_messages(origin_adapter)
+    row = _scheduled_wake()
+    row["payload"] = row.pop("eventMeta")["payload"]
+    await origin_adapter._handle_inbound(row)
+    event, = received
+    assert event.turn_origin() == "kanban_wake"
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param({}, id="owner"),
+    pytest.param({"peerConversationId": 73}, id="peer"),
+    pytest.param({"senderType": "room_agent", "senderAssistantId": 42}, id="room-agent"),
+    pytest.param({"peerConversationId": 73, "eventMeta": _scheduled_wake()["eventMeta"]},
+                 id="peer-with-task-metadata"),
+    pytest.param({"eventMeta": {"source": "scheduler", "payload": {}}}, id="no-task"),
+    pytest.param({"eventMeta": {"payload": ["scheduledTaskId"]}}, id="malformed"),
+    pytest.param({"eventMeta": {"payload": {"scheduledTaskId": None}}}, id="null"),
+])
+async def test_inbound_without_turn_origin(origin_adapter, extra):
+    received = _capture_gateway_messages(origin_adapter)
+    await origin_adapter._handle_inbound({
+        "assistantId": 7, "chatId": 11, "messageId": 101, "userId": "owner",
+        "text": "Tell me about scheduledTaskId", "messageType": "standard", **extra,
+    }, batchable=False)
+    event, = received
+    assert event.turn_origin() is None
+
+
+async def test_button_tap_has_no_turn_origin(origin_adapter):
+    received = _capture_gateway_messages(origin_adapter)
+    await origin_adapter._handle_inbound_click({
+        "assistantId": 7, "chatId": 11, "messageId": 101, "userId": "owner",
+        "callbackData": "continue", "buttonText": "Continue",
+    })
+    event, = received
+    assert event.turn_origin() is None
+
+
+async def test_scheduled_wake_on_old_gateway_without_turn_origin(monkeypatch):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    row = _scheduled_wake()
+    await adapter._handle_inbound(row)
+    event, = received
+    assert event.text == row["text"]
+    assert not hasattr(event, "turn_origin")
+    assert not hasattr(event, "_turn_origin")
+
+
 async def test_reconnect_triggers_backfill(mock_bgos_server, monkeypatch):
     """After reconnect the adapter calls fetch_inbound_since(last_id) and
     feeds each returned message through the translation pipeline."""
