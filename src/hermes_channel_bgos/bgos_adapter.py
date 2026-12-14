@@ -957,6 +957,25 @@ def _normalize_inbound_payload(data: dict) -> dict:
             out[snake] = out[camel]
     return out
 
+
+def _is_scheduled_wake(data: dict) -> bool:
+    """Recognize a task ID in the normalized HOAI row, never in message text."""
+    if data.get("peer_conversation_id") is not None or data.get("sender_type") in (
+        "peer", "room_agent",
+    ):
+        return False
+    meta = data.get("event_meta")
+    payload = meta.get("payload") if isinstance(meta, dict) else None
+    if payload is None:
+        payload = data.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    task_id = payload.get("scheduledTaskId")
+    return (type(task_id) is int and task_id > 0) or (
+        isinstance(task_id, str) and bool(task_id.strip())
+    )
+
+
 # Strip Telegram MarkdownV2 punctuation escapes that some agents emit out
 # of habit. BGOS's mobile renderer is CommonMark; the backslashes show
 # through as ugly visible characters otherwise. Match only the
@@ -6704,7 +6723,10 @@ class BGOSAdapter(BasePlatformAdapter):
         # save below so the deferred flush gets to set the merged text
         # without the live save overwriting it with the last fragment.
         # `batchable=False` opts out (backfill replay, /retry replay).
-        if batchable and self._should_batch_event(event):
+        # A batch keeps only the last row's metadata. Keep a wake separate
+        # from typed text even when the row lacks messageType.
+        scheduled_wake = _is_scheduled_wake(data)
+        if batchable and not scheduled_wake and self._should_batch_event(event):
             self._enqueue_text_batch(event=event, text=agent_visible_text)
             return
 
@@ -6715,6 +6737,7 @@ class BGOSAdapter(BasePlatformAdapter):
             agent_visible_text
             and event.message_type != "slash_command"
             and not from_room_agent
+            and not scheduled_wake  # /retry replays text without its origin
         ):
             self._state.last_user_text_by_chat[event.chat_id] = agent_visible_text
 
@@ -6814,6 +6837,12 @@ class BGOSAdapter(BasePlatformAdapter):
                             setattr(gateway_event, attr, value)
                         except Exception:
                             pass
+            if scheduled_wake:
+                # Hermes 1.0 has no scheduler origin. Like a Kanban wake,
+                # a task wakes an existing chat without a person present.
+                set_origin = getattr(gateway_event, "set_turn_origin", None)
+                if callable(set_origin):
+                    set_origin("kanban_wake")
             await self._hand_over(
                 gateway_event, event.chat_id, aid_int, tag_anchor=tag_anchor,
             )

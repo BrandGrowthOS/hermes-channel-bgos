@@ -336,6 +336,8 @@ Machine-generated traffic, dashboard button dispatches, reply-watcher pushes, ex
 
 **Delivery semantics are identical to a normal inbound user message**, wake, unread, notifications, WS push all unchanged. Reply/act normally; your reply renders as a standard assistant message.
 
+**Scheduled wakes on Hermes.** When HOAI sends `eventMeta.payload.scheduledTaskId`, the adapter marks the turn as unattended with `kanban_wake`. Hermes 1.0 blocks risky writes by default in these turns, including merges and pushes to main. A wake stays separate from typed messages and leaves the owner's last message available for `/retry`. Older Hermes versions without origin support still receive the message.
+
 **Outbound maintenance exception:** channel adapters may also post `messageType: "event"` messages with `sender: "assistant"` for maintenance surfaces such as update prompts, confirmations, and status cards. BGOS renders these as the same quiet event card; because they are outbound assistant messages, they do not wake or dispatch the agent.
 
 **Transitional shim (backend-side, temporary):** until all senders pass `eventMeta` natively, the backend auto-upgrades inbound user messages whose `text` starts with `📋 ` / `📞 ` / `🕓 ` / `📬 ` to `messageType: "event"` with a synthesized `eventMeta`. Removable once the five n8n senders adopt the structured contract (n8n node "Event" message type, phase 2).

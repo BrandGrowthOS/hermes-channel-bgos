@@ -2,6 +2,10 @@
 
 Older releases are described in the README sections named after their version.
 
+## 0.32.4 (unreleased)
+
+- HOAI scheduled wakes now reach Hermes 1.0 as unattended turns, so its default approvals block risky writes such as merging a pull request or pushing to main.
+
 ## 0.32.3 (unreleased)
 
 Another agent's tag in a group reaches a Hermes agent, and a deleted agent's route is dropped at once.
