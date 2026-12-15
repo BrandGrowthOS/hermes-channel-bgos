@@ -7,6 +7,7 @@ run it in a thread executor so the loop stays free to serve the request.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +21,26 @@ SERVED = (
     "(channel: hermes, canon v2026.07.11)\n\n"
     "You are talking with a human through BGOS. Reply concisely."
 )
+
+
+def test_custom_reply_is_click_only_in_guide():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "bgos-agent-capabilities.md"
+    custom = next(
+        line for line in guide.read_text(encoding="utf8").splitlines()
+        if line.startswith("- `__custom__`")
+    )
+    assert "only on the click" in custom
+    assert "no new message ID" in custom
+
+
+def test_cardless_button_hint_in_all_copies():
+    from hermes_channel_bgos.plugin import _MESSAGE_ID_HINT
+
+    assert "[bgos button reply]" in _MESSAGE_ID_HINT
+    assert _MESSAGE_ID_HINT in BGOS_PLATFORM_HINT
+    root = Path(__file__).resolve().parents[1]
+    for path in ("docs/bgos-agent-capabilities.md", "hermes-fork-patch/0001-bgos-integration.patch"):
+        assert _MESSAGE_ID_HINT in (root / path).read_text(encoding="utf8")
 
 
 async def test_get_capabilities_sends_channel_and_pairing_header(mock_bgos_server):
@@ -65,6 +86,7 @@ async def test_resolve_platform_hint_prefers_served_canon(
     assert "Only line 1" in hint
     assert "earlier=A,B" in hint
     assert "answered_card=N" in hint
+    assert "[bgos button reply]" in hint
     req = mock_bgos_server.last_request("GET", "/api/v1/integrations/capabilities")
     assert req.query["channel"] == "hermes"
     assert req.query["daemonVersion"] == __version__
