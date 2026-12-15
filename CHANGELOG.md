@@ -2,6 +2,12 @@
 
 Older releases are described in the README sections named after their version.
 
+## 0.32.6 (unreleased)
+
+- Federated rows stay separate from local messages. Unnumbered text with an invisible prefix can no longer imitate a message header.
+- Only the pairing owner can answer a pending gateway update. Yes and No buttons send the same answers as typing `y` and `n`.
+- The guide explains button replies without a card ID and custom text delivered only on the click.
+
 ## 0.32.5 (unreleased)
 
 - Incoming chat messages show their BGOS ID on line one. A batch from one sender uses `[bgos message_id=N earlier=A,B]` with the newest ID first. Lookalikes in the body stay ordinary text.

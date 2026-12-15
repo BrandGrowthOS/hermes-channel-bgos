@@ -30,6 +30,7 @@ import uuid
 import weakref
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable
@@ -943,7 +944,7 @@ def frame_room_agent_text(text: str, sender_assistant_id: int | None) -> str:
 def _with_message_id(text: str, message_id: int | None, earlier: str = "") -> str:
     """Reserve line one for the delivery. Never parse an ID from the body."""
     if not message_id:
-        if text.lstrip().startswith("[bgos "):
+        if re.match(r"[\s\u200b\ufeff]*\[bgos ", text):
             return f"[bgos unnumbered]\n{text}"
         return text
     history = f" earlier={earlier}" if earlier else ""
@@ -953,6 +954,9 @@ def _with_message_id(text: str, message_id: int | None, earlier: str = "") -> st
 def _batch_sender(data: dict) -> str | None:
     """Prefer the actual author on push and poll. In a room the envelope
     can name the pairing owner for every participant."""
+    # A federated message carries the local owner's envelope.
+    if data.get("external") or data.get("crossInstance") or data.get("cross_instance"):
+        return None
     sender = data.get("sender")
     authors = [data[k] for k in ("sender_user_id", "senderUserId") if k in data]
     if isinstance(sender, dict):
@@ -972,6 +976,36 @@ def _batch_sender(data: dict) -> str | None:
     else:
         author = data.get("user_id")
     return author if isinstance(author, str) and author.strip() else None
+
+
+@dataclass(frozen=True)
+class _PendingUpdate:
+    session_key: str
+    owner: str | None
+
+    def accepts(self, writer: str | None) -> bool:
+        return bool(self.owner) and self.owner == writer
+
+
+def _update_author(data: dict, author: str | None) -> str | None:
+    """An update needs a human writer. The envelope fallback is only for batching."""
+    sender = data.get("sender")
+    if not isinstance(sender, dict) and "sender_user_id" not in data and "senderUserId" not in data:
+        return None
+    if (
+        data.get("sender_type") not in (None, "user")
+        or data.get("sender_assistant_id") is not None
+        or data.get("peer_conversation_id") is not None
+        or data.get("message_type", "standard") not in ("standard", "slash_command")
+        or data.get("isSharedRecipient")
+        or data.get("is_shared_recipient")
+        or data.get("sender_relationship") == "shared_recipient"
+        or (isinstance(sender, dict) and sender.get("relationship") == "shared_recipient")
+        or data.get("humanPrincipal", True) is not True
+        or _is_scheduled_wake(data)
+    ):
+        return None
+    return author
 
 
 def _normalize_inbound_payload(data: dict) -> dict:
@@ -1098,6 +1132,7 @@ class MessageEvent:
     app_owner_id: str | None = None
     app_prompt: tuple[str, tuple, tuple] | None = None
     batch_sender: str | None = None
+    update_author: str | None = None
 
     @property
     def gateway_message_id(self) -> str | None:
@@ -1105,10 +1140,12 @@ class MessageEvent:
 
     @classmethod
     def from_ws(cls, data: dict, *, agent_route: str) -> "MessageEvent":
+        author = _batch_sender(data)
         return cls(
             platform="bgos",
             app_owner_id=app_owner_from_inbound(data),
-            batch_sender=_batch_sender(data),
+            batch_sender=author,
+            update_author=_update_author(data, author),
             chat_id=data["chat_id"],
             message_id=_positive_int_or_none(data.get("message_id")),
             user_id=data.get("user_id", ""),
@@ -2989,6 +3026,7 @@ class BGOSAdapter(BasePlatformAdapter):
     async def _hand_over(
         self, event: Any, chat_id: Any, assistant_id: Any,
         *, tag_anchor: int | None = None,
+        update_reply: _PendingUpdate | None = None,
     ) -> None:
         """handle_message, as the agent the row was addressed to: the turn
         the gateway starts for it speaks as that agent (_TURN_SPEAKER).
@@ -3009,6 +3047,8 @@ class BGOSAdapter(BasePlatformAdapter):
         it (no person's words or turn came first), else None. It is applied
         only when the tag goes in here; a held tag leaves the anchor of the
         turn it waits behind alone, and is anchored when it is released."""
+        if update_reply is not None:
+            event._bgos_update_reply = (update_reply, self._app_prompt(event))
         row = getattr(event, "raw_message", None) or event
         if getattr(row, "sender_type", None) == "room_agent":
             if self._gateway_takes_no_new_turn():
@@ -3127,6 +3167,21 @@ class BGOSAdapter(BasePlatformAdapter):
                 self._held_room_agent_tags.pop(session_key, None)
             if self._held_room_agent_tasks.get(session_key) is asyncio.current_task():
                 self._held_room_agent_tasks.pop(session_key, None)
+
+    def set_message_handler(self, handler: Callable) -> None:
+        """Check again at gateway intake, after any session queue or merge."""
+        @wraps(handler)
+        async def guarded(event: Any) -> Any:
+            pending = self._pending_update(source=getattr(event, "source", None))
+            reply = getattr(event, "_bgos_update_reply", None)
+            if pending is not None or reply is not None:
+                # A queued chat row must never answer a newly opened prompt.
+                # A stale or changed answer must not become ordinary chat.
+                if pending is None or reply != (pending, self._app_prompt(event)):
+                    return None
+            return await handler(event)
+
+        super().set_message_handler(guarded)
 
     async def handle_message(self, event: Any) -> None:
         """Every turn speaks as the agent its event names (0.32.3): the BGOS
@@ -6335,9 +6390,8 @@ class BGOSAdapter(BasePlatformAdapter):
     # send_update_prompt (Task 5.1) — yes/no inline confirmation called by
     # Hermes's gateway during stash-restore / config-migration flows. Mirrors
     # gateway/platforms/telegram.py:2006. Callback shape `update_prompt:y` /
-    # `update_prompt:n`. Unlike send_exec_approval / send_slash_confirm, we
-    # keep no adapter-side resolution state here — Hermes's gateway already
-    # handles those callbacks (waits on a future or sends a follow-up).
+    # `update_prompt:n`. The click handler passes the owner's choice to
+    # the same gateway prompt that consumes a typed answer.
     # -------------------------------------------------------------------------
 
     async def send_update_prompt(
@@ -6359,9 +6413,7 @@ class BGOSAdapter(BasePlatformAdapter):
         call raises TypeError and silently falls back to plain text.
 
         Two-button inline UI: Yes / No. Callback shape `update_prompt:y` /
-        `update_prompt:n`. The gateway resolves these callbacks itself
-        (waits on a future keyed by chat_id / session_key); we don't keep
-        adapter-side resolution state.
+        `update_prompt:n`. The gateway reads the answer from the event text.
         """
         text = f"⚕ **Update needs your input:**\n\n{prompt}"
         if default:
@@ -6687,6 +6739,11 @@ class BGOSAdapter(BasePlatformAdapter):
                 return
 
         event = MessageEvent.from_ws(data, agent_route=route)
+        pending = self._pending_update(event.chat_id, event.user_id, route)
+        if pending and (not dedup or not pending.accepts(event.update_author)):
+            # A room shares a session. Even a slash command or a retry would
+            # be consumed as the answer before the gateway runs the command.
+            return
         tag_anchor: int | None = None
         if from_room_agent:
             # The tag skips the batch: a person's words still waiting in it
@@ -6760,7 +6817,7 @@ class BGOSAdapter(BasePlatformAdapter):
         gateway_input = (
             event.message_type == "slash_command"
             or (event.text or "").startswith("/")
-            or self._update_reply_pending(event.chat_id, event.user_id, event.agent_route)
+            or pending is not None
         )
         chat_key = (event.chat_id, event.assistant_id)
         if (
@@ -6769,10 +6826,10 @@ class BGOSAdapter(BasePlatformAdapter):
         ):
             # Keep the normal delay for a lone row so held room tags wait
             # their turn. An unknown speaker can never join another row.
-            while pending := self._pending_text_batches.get(chat_key):
+            while batch := self._pending_text_batches.get(chat_key):
                 if (
                     event.batch_sender is not None
-                    and self._batch_key(pending[-1]) == self._batch_key(event)
+                    and self._batch_key(batch[-1]) == self._batch_key(event)
                 ):
                     break
                 await self._flush_pending_text(chat_key)
@@ -6821,6 +6878,7 @@ class BGOSAdapter(BasePlatformAdapter):
                 event.text = agent_visible_text
                 await self._hand_over(
                     event, event.chat_id, aid_int, tag_anchor=tag_anchor,
+                    update_reply=pending,
                 )
                 return
             self._stamp_source_profile(source, route)
@@ -6900,30 +6958,37 @@ class BGOSAdapter(BasePlatformAdapter):
                     set_origin("kanban_wake")
             await self._hand_over(
                 gateway_event, event.chat_id, aid_int, tag_anchor=tag_anchor,
+                update_reply=pending,
             )
         else:
             event.text = agent_visible_text
             await self._hand_over(
                 event, event.chat_id, aid_int, tag_anchor=tag_anchor,
+                update_reply=pending,
             )
 
-    def _update_reply_pending(self, chat_id: Any, user_id: Any, route: str) -> bool:
-        """Match the gateway's pending /update prompt for this session only."""
+    def _pending_update(
+        self, chat_id: Any = None, user_id: Any = None, route: str | None = None,
+        *, source: Any = None,
+    ) -> _PendingUpdate | None:
+        """Return the pending session and its pairing owner, including on older gateways."""
         runner = getattr(self, "gateway_runner", None)
         if runner is None:
-            # Older gateways install the runner's bound handler directly.
-            runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+            handler = getattr(self, "_message_handler", None)
+            runner = getattr(getattr(handler, "__wrapped__", handler), "__self__", None)
         pending = getattr(runner, "_update_prompt_pending", None)
         if not pending:
-            return False
+            return None
         try:
-            source = self.build_source(
-                chat_id=str(chat_id), user_id=str(user_id) if user_id else None,
-            )
-            self._stamp_source_profile(source, route)
-            return bool(pending.get(runner._session_key_for_source(source)))
+            if source is None:
+                source = self.build_source(
+                    chat_id=str(chat_id), user_id=str(user_id) if user_id else None,
+                )
+                self._stamp_source_profile(source, route)
+            key = runner._session_key_for_source(source)
+            return _PendingUpdate(key, self.pairing_user_id) if pending.get(key) else None
         except AttributeError:
-            return False
+            return None
 
     @staticmethod
     def _batch_key(event: MessageEvent) -> tuple:
@@ -7042,7 +7107,11 @@ class BGOSAdapter(BasePlatformAdapter):
 
         # Update the retry cache with the merged text so /retry replays
         # the full message rather than just the last fragment.
-        if not self._update_reply_pending(event.chat_id, event.user_id, event.agent_route):
+        pending = self._pending_update(event.chat_id, event.user_id, event.agent_route)
+        if pending:
+            if not all(pending.accepts(row.update_author) for row in batch):
+                return
+        else:
             self._state.last_user_text_by_chat[event.chat_id] = "".join(row.text for row in batch)
             earlier = ",".join(str(row.message_id) for row in batch[:-1])
             merged = _with_message_id(merged, event.message_id, earlier)
@@ -7060,7 +7129,9 @@ class BGOSAdapter(BasePlatformAdapter):
                     )
                 except AttributeError:
                     event.text = merged
-                    await self._hand_over(event, event.chat_id, batch_assistant_id)
+                    await self._hand_over(
+                        event, event.chat_id, batch_assistant_id, update_reply=pending,
+                    )
                     return
                 self._stamp_source_profile(source, event.agent_route)
                 # A batch holds a person's words only (a tag never batches).
@@ -7079,10 +7150,13 @@ class BGOSAdapter(BasePlatformAdapter):
                 )
                 await self._hand_over(
                     gateway_event, event.chat_id, batch_assistant_id,
+                    update_reply=pending,
                 )
             else:
                 event.text = merged
-                await self._hand_over(event, event.chat_id, batch_assistant_id)
+                await self._hand_over(
+                    event, event.chat_id, batch_assistant_id, update_reply=pending,
+                )
         except Exception:
             log.exception(
                 "deferred text-batch dispatch failed chat=%s msg=%s",
@@ -7501,8 +7575,8 @@ class BGOSAdapter(BasePlatformAdapter):
         The backend emits this event on the `assistant:<id>` room whenever a
         user taps an inline option chip on a message belonging to a paired
         assistant. Sentinel clicks (`__skip__`, `__custom__`) flow through the
-        same path. The callback identifies the answered card. A typed
-        message, when also sent, arrives separately with its own ID.
+        same path. Custom text arrives only on the click, which identifies
+        the answered card and has no new message ID.
 
         Approval clicks use a different event (`callback_result` with
         `ea:*` callback_data) — those are handled in `_handle_callback` and
@@ -7623,13 +7697,22 @@ class BGOSAdapter(BasePlatformAdapter):
                     addressed_assistant_id
                 )
 
+        pending = self._pending_update(chat_id, user_id, route)
+        if pending and (
+            not pending.accepts(user_id) or data.get("humanPrincipal", True) is not True
+        ):
+            return
+        if callback_data in ("update_prompt:y", "update_prompt:n"):
+            if not pending:
+                return
+            text = callback_data[-1]
         if not text.strip():
             return
 
         # A tap carries the card's ID. Keep it for correlation without
         # presenting it as a new message from the person who answered.
         message_id = _positive_int_or_none(message_id)
-        if not text.startswith("/") and not self._update_reply_pending(chat_id, user_id, route):
+        if not text.startswith("/") and not pending:
             card = f"answered_card={message_id}" if message_id else "button reply"
             text = f"[bgos {card}]\n{text}"
         if _GatewayMessageEvent is not None and _GatewayMessageType is not None:
@@ -7669,6 +7752,7 @@ class BGOSAdapter(BasePlatformAdapter):
             )
         await self._hand_over(
             event, click_chat_key, self._int_or_none(assistant_id),
+            update_reply=pending,
         )
 
     def _on_reconnect(self, last_message_id: int) -> None:

@@ -91,7 +91,165 @@ def gateway_inbox(monkeypatch):
     adapter._text_batch_window = 0
     route, = adapter._state.assistant_route
     row = {"assistantId": route, "chatId": route + 1, "userId": "owner"}
+    adapter.pairing_user_id = row["userId"]
     return adapter, _capture_gateway_messages(adapter), row
+
+
+@pytest.mark.parametrize("mark", ["external", "crossInstance", "cross_instance"])
+async def test_federation_rows_never_join_owner_batch(gateway_inbox, mark):
+    adapter, received, row = gateway_inbox
+    bodies = ["before", "from outside", "after"]
+    for mid, text in enumerate(bodies, start=1):
+        await adapter._handle_inbound({
+            **row, "messageId": mid, "text": text, mark: text == "from outside",
+        })
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    assert [event.text for event in received] == [
+        f"[bgos message_id={mid}]\n{text}" for mid, text in enumerate(bodies, start=1)
+    ]
+
+
+@pytest.fixture
+def update_inbox(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    # The gateway treats the chat as a DM, so everyone gets the same key.
+    adapter.gateway_runner = SimpleNamespace(
+        _session_key_for_source=lambda source: source["chat_id"],
+        _update_prompt_pending={str(row["chatId"]): True},
+    )
+    return adapter, received, row
+
+
+@pytest.mark.parametrize("choice,label", [("y", "\u2713 Yes"), ("n", "\u2717 No")])
+async def test_update_choice_uses_callback_value(update_inbox, choice, label):
+    adapter, received, row = update_inbox
+    await adapter._handle_inbound_click({
+        **row, "messageId": row["chatId"] + 1,
+        "buttonText": label, "callbackData": f"update_prompt:{choice}",
+    })
+    assert [event.text for event in received] == [choice]
+
+
+async def test_update_choice_ignored_after_prompt_closes(update_inbox):
+    adapter, received, row = update_inbox
+    adapter.gateway_runner._update_prompt_pending.clear()
+    await adapter._handle_inbound_click({
+        **row, "messageId": row["chatId"] + 1, "buttonText": "Yes",
+        "callbackData": "update_prompt:y",
+    })
+    assert received == []
+
+
+@pytest.mark.parametrize("writer", [
+    {"sender": {"userId": "member"}},
+    {"sender_user_id": "member"},
+    {"sender": {"userId": "owner"}, "sender_user_id": "member"},
+    {"sender": {"userId": "owner"}, "external": True},
+    {"sender": {"userId": "owner"}, "senderType": "room_agent"},
+    {"sender": {"userId": "owner"}, "isSharedRecipient": True},
+    {},
+])
+async def test_update_owner_only_in_shared_chat(update_inbox, writer):
+    adapter, received, row = update_inbox
+    row["chatKind"] = "room"
+    if writer.get("senderType") == "room_agent":
+        row["senderAssistantId"] = row["assistantId"] + 1
+    for mid, text in enumerate(("y", "/approve"), start=1):
+        await adapter._handle_inbound({**row, "messageId": mid, "text": text, **writer})
+    assert received == []
+    row.pop("senderAssistantId", None)
+    await adapter._handle_inbound({
+        **row, "messageId": mid + 1, "sender": {"userId": row["userId"]}, "text": "/deny",
+    })
+    assert [event.text for event in received] == ["/deny"]
+
+
+async def test_update_owner_only_requires_writer_and_pairing(update_inbox):
+    adapter, received, row = update_inbox
+    # The envelope alone names the pairing owner even for someone else's words.
+    await adapter._handle_inbound({**row, "messageId": row["chatId"] + 1, "text": "y"})
+    adapter.pairing_user_id = None
+    await adapter._handle_inbound({
+        **row, "messageId": row["chatId"] + 2, "text": "y", "sender_user_id": row["userId"],
+    })
+    assert received == []
+
+
+@pytest.mark.parametrize("tapper", [
+    {"userId": "member"}, {"userId": ""}, {"humanPrincipal": False},
+])
+async def test_update_owner_only_on_click(update_inbox, tapper):
+    adapter, received, row = update_inbox
+    for callback in ("update_prompt:y", "__custom__"):
+        await adapter._handle_inbound_click({
+            **row, **tapper, "messageId": row["chatId"] + 1,
+            "callbackData": callback, "buttonText": "Yes", "customText": "y",
+        })
+    assert received == []
+
+
+async def test_update_owner_only_when_prompt_opens_during_batch(update_inbox):
+    adapter, received, row = update_inbox
+    pending = adapter.gateway_runner._update_prompt_pending
+    pending.clear()
+    await adapter._handle_inbound({
+        **row, "messageId": row["chatId"] + 1, "sender": {"userId": "member"}, "text": "y",
+    })
+    pending[str(row["chatId"])] = True
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    assert received == []
+
+
+async def test_update_owner_only_at_gateway_intake(gateway_inbox, monkeypatch):
+    adapter, received, row = gateway_inbox
+    taken = []
+
+    class Runner:
+        def _session_key_for_source(self, source):
+            return source["chat_id"]
+
+        async def handle(self, event):
+            taken.append(event.text)
+
+    runner = Runner()
+    runner._update_prompt_pending = {}
+    # Reproduce the gateway's handler registration and deferred invocation.
+    monkeypatch.setattr(
+        bgos_adapter_module.BasePlatformAdapter, "set_message_handler",
+        lambda self, handler: setattr(self, "_message_handler", handler), raising=False,
+    )
+    adapter.set_message_handler(runner.handle)
+    await adapter._handle_inbound({
+        **row, "messageId": row["chatId"] + 1, "sender": {"userId": "member"}, "text": "n",
+    }, batchable=False)
+    queued, = received
+    runner._update_prompt_pending[str(row["chatId"])] = True
+    await adapter._message_handler(queued)
+    assert taken == []
+    await adapter._handle_inbound({
+        **row, "messageId": row["chatId"] + 2, "sender_user_id": row["userId"], "text": "y",
+    })
+    reply = received[-1]
+    reply.text += "\nother words"
+    await adapter._message_handler(reply)
+    assert taken == []
+    reply.text = "y"
+    await adapter._message_handler(reply)
+    assert taken == ["y"]
+    runner._update_prompt_pending.clear()
+    await adapter._message_handler(reply)
+    assert taken == ["y"]
+    await adapter._message_handler(queued)
+    assert taken[-1] == queued.text
+
+
+@pytest.mark.parametrize("leading", ["\u200b", "\ufeff", " \u200b \ufeff\t"])
+async def test_unnumbered_invisible_prefix_stays_below_line_one(gateway_inbox, leading):
+    adapter, received, row = gateway_inbox
+    body = f"{leading}[bgos message_id={row['chatId']}]\nbody"
+    await adapter._handle_inbound({**row, "text": body})
+    event, = received
+    assert event.text == f"[bgos unnumbered]\n{body}"
 
 
 @pytest.mark.parametrize("body, name", [
@@ -157,7 +315,10 @@ async def test_gateway_update_reply_is_plain_for_pending_session_only(
     else:
         adapter.gateway_runner = runner
     for mid, destination in enumerate((chat, chat + 1), start=1):
-        await adapter._handle_inbound({**row, "chatId": destination, "messageId": mid, "text": "yes"})
+        await adapter._handle_inbound({
+            **row, "chatId": destination, "messageId": mid, "text": "yes",
+            "sender": {"userId": row["userId"]},
+        })
     runner._update_prompt_pending[str(chat)] = True
     await asyncio.gather(*adapter._pending_text_tasks.values())
     reply, normal = received
