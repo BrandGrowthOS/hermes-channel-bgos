@@ -4,7 +4,8 @@ Older releases are described in the README sections named after their version.
 
 ## 0.32.5 (unreleased)
 
-- Each incoming message with a BGOS ID now starts with `[bgos message_id=N]` in the text the agent sees. Messages delivered together keep their own IDs in order.
+- Incoming chat messages show their BGOS ID on line one. A batch from one sender uses `[bgos message_id=N earlier=A,B]` with the newest ID first. Lookalikes in the body stay ordinary text.
+- Commands, text starting with `/` and pending `/update` replies stay plain. Button replies identify the answered card separately, and blank taps start no turn.
 
 ## 0.32.4 (unreleased)
 

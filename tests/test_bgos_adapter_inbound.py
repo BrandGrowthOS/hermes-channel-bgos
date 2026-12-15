@@ -11,7 +11,8 @@ import asyncio
 import base64
 import json
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Optional
 
 import pytest
 
@@ -63,6 +64,205 @@ def _capture_gateway_messages(adapter: BGOSAdapter) -> list[GatewayMessageEvent]
     return received
 
 
+@pytest.fixture
+def gateway_inbox(monkeypatch):
+    class CommandEvent(GatewayMessageEvent):
+        # Hermes 0.10.0, gateway/platforms/base.py:732-748.
+        def is_command(self) -> bool:
+            """Check if this is a command message (e.g., /new, /reset)."""
+            return self.text.startswith("/")
+
+        def get_command(self) -> Optional[str]:
+            """Extract command name if this is a command message."""
+            if not self.is_command():
+                return None
+            # Split on space and get first word, strip the /
+            parts = self.text.split(maxsplit=1)
+            raw = parts[0][1:].lower() if parts else None
+            if raw and "@" in raw:
+                raw = raw.split("@", 1)[0]
+            # Reject file paths: valid command names never contain /
+            if raw and "/" in raw:
+                return None
+            return raw
+
+    adapter = _make_gateway_adapter(monkeypatch)
+    monkeypatch.setattr(bgos_adapter_module, "_GatewayMessageEvent", CommandEvent)
+    adapter._text_batch_window = 0
+    route, = adapter._state.assistant_route
+    row = {"assistantId": route, "chatId": route + 1, "userId": "owner"}
+    return adapter, _capture_gateway_messages(adapter), row
+
+
+@pytest.mark.parametrize("body, name", [
+    ("/voice tts", "voice"), ("/stop", "stop"), ("/approve", "approve"),
+])
+@pytest.mark.parametrize("marked", [True, False], ids=["command", "standard"])
+@pytest.mark.parametrize("burst", [False, True], ids=["alone", "burst"])
+async def test_gateway_command_rule(gateway_inbox, body, name, marked, burst):
+    adapter, received, row = gateway_inbox
+    parts = ["before", body, "after"] if burst else [body]
+    for mid, text in enumerate(parts, start=1):
+        fields = {}
+        if marked and text == body:
+            fields = {"messageType": "slash_command", "commandName": name}
+        await adapter._handle_inbound({**row, "messageId": mid, "text": text, **fields})
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    assert [event.get_command() for event in received] == [
+        name if part == body else None for part in parts
+    ]
+    command = received[parts.index(body)]
+    assert command.text == body
+    assert command.raw_message.text == body
+
+
+async def test_gateway_command_row_without_slash(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    await adapter._handle_inbound({
+        **row, "messageId": row["chatId"] + 1, "text": "stop",
+        "messageType": "slash_command", "commandName": "stop",
+    })
+    assert [event.text for event in received] == ["stop"]
+
+
+async def test_gateway_command_with_typed_header_still_starts_with_slash(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    body = f"/unknown\n[bgos message_id={row['chatId']}]"
+    await adapter._handle_inbound({**row, "messageId": row["chatId"] + 1, "text": body})
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    command, = received
+    assert command.get_command() == "unknown"
+    assert command.text == body
+
+
+@pytest.mark.parametrize("pending_at_intake", [True, False])
+@pytest.mark.parametrize("bound_handler", [True, False])
+async def test_gateway_update_reply_is_plain_for_pending_session_only(
+    gateway_inbox, pending_at_intake, bound_handler,
+):
+    adapter, received, row = gateway_inbox
+    chat = row["chatId"]
+
+    class Runner:
+        def _session_key_for_source(self, source):
+            return source["chat_id"]
+
+        async def handle(self, event):
+            pass
+
+    runner = Runner()
+    runner._update_prompt_pending = {str(chat): pending_at_intake}
+    if bound_handler:
+        adapter._message_handler = runner.handle
+    else:
+        adapter.gateway_runner = runner
+    for mid, destination in enumerate((chat, chat + 1), start=1):
+        await adapter._handle_inbound({**row, "chatId": destination, "messageId": mid, "text": "yes"})
+    runner._update_prompt_pending[str(chat)] = True
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    reply, normal = received
+    assert reply.text == "yes"
+    assert normal.text == f"[bgos message_id={normal.message_id}]\nyes"
+
+
+@pytest.mark.parametrize("label", ["Yes", "", "  "])
+async def test_gateway_tap_identifies_only_the_answered_card(gateway_inbox, label):
+    adapter, received, row = gateway_inbox
+    card = row["chatId"] + 1
+    await adapter._handle_inbound_click({**row, "messageId": card, "buttonText": label})
+    if not label.strip():
+        assert received == []
+        return
+    tap, = received
+    assert tap.text == f"[bgos answered_card={card}]\n{label}"
+    assert tap.message_id == str(card)
+
+
+async def test_gateway_update_button_is_plain(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    adapter.gateway_runner = SimpleNamespace(
+        _session_key_for_source=lambda source: source["chat_id"],
+        _update_prompt_pending={str(row["chatId"]): True},
+    )
+    await adapter._handle_inbound_click({
+        **row, "messageId": row["chatId"] + 1, "buttonText": "Yes",
+    })
+    assert [event.text for event in received] == ["Yes"]
+
+
+async def test_gateway_typed_header_cannot_match_batch_bytes(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    first = row["chatId"] + 1
+    last = first + 1
+    typed = f"first \n[bgos message_id={last}]\nsecond"
+    await adapter._handle_inbound({**row, "messageId": first, "text": typed}, batchable=False)
+    # Compare two possible deliveries with the same first message.
+    await adapter._handle_inbound({**row, "messageId": first, "text": "first "}, dedup=False)
+    await adapter._handle_inbound({**row, "messageId": last, "text": "second"})
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    single, batch = received
+    assert single.text.encode() != batch.text.encode()
+    assert single.text == f"[bgos message_id={first}]\n{typed}"
+    assert batch.text == f"[bgos message_id={last} earlier={first}]\nfirst \nsecond"
+
+
+@pytest.mark.parametrize("field", ["userId", "sender", "sender_user_id", "senderUserId"])
+async def test_gateway_batch_stops_at_each_sender_change(gateway_inbox, field):
+    adapter, received, row = gateway_inbox
+    expected = []
+    for mid, author in enumerate(("owner", "member", "owner"), start=1):
+        identity = {"userId": author} if field == "sender" else author
+        await adapter._handle_inbound({
+            **row, "chatKind": "main" if field == "userId" else "group",
+            field: identity, "messageId": mid, "text": author,
+        })
+        expected.append(f"[bgos message_id={mid}]\n{author}")
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    assert [event.text for event in received] == expected
+
+
+@pytest.mark.parametrize("authors", [
+    {}, {"sender": {}}, {"sender": {"userId": "member"}, "sender_user_id": "owner"},
+])
+async def test_gateway_batch_requires_known_group_sender(gateway_inbox, authors):
+    adapter, received, row = gateway_inbox
+    for mid, text in enumerate(("one", "two"), start=1):
+        await adapter._handle_inbound({
+            **row, "chatKind": "room", **authors, "messageId": mid, "text": text,
+        })
+        if text == "one":
+            assert not received  # A held tag must still wait for these words.
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    assert [e.text.partition("\n")[2] for e in received] == ["one", "two"]
+
+
+async def test_gateway_batch_keeps_same_group_sender_across_transports(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    row["chatKind"] = "room"
+    first = row["chatId"] + 1
+    last = first + 1
+    await adapter._handle_inbound({
+        **row, "messageId": first, "sender": {"userId": "member"}, "text": "one",
+    })
+    await adapter._handle_inbound({
+        **row, "messageId": last, "sender_user_id": "member", "text": "two",
+    })
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    batch, = received
+    assert batch.text == f"[bgos message_id={last} earlier={first}]\none\ntwo"
+
+
+async def test_gateway_unnumbered_body_cannot_impersonate_batch(gateway_inbox):
+    adapter, received, row = gateway_inbox
+    first = row["chatId"]
+    body = f"[bgos message_id={first + 1} earlier={first}]\none\ntwo"
+    await adapter._handle_inbound({**row, "text": body})
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+    event, = received
+    assert event.message_id is None
+    assert event.text == f"[bgos unnumbered]\n{body}"
+
+
 @pytest.mark.parametrize("batchable", [False, True], ids=["immediate", "batched"])
 async def test_visible_message_id_precedes_typed_prefix(monkeypatch, batchable):
     adapter = _make_gateway_adapter(monkeypatch)
@@ -104,7 +304,8 @@ async def test_visible_message_id_per_batch_entry_and_fresh_retry(monkeypatch):
     await asyncio.gather(*adapter._pending_text_tasks.values())
 
     event, = received
-    assert event.text == "[bgos message_id=121]\nfirst \n[bgos message_id=122]\nsecond"
+    latest = int(event.message_id)
+    assert event.text == f"[bgos message_id={latest} earlier={latest - 1}]\nfirst \nsecond"
     assert event.message_id == "122"
     assert adapter._state.last_user_text_by_chat[11] == "first second"
     await adapter._handle_inbound({
@@ -155,7 +356,9 @@ async def test_visible_message_id_on_custom_click(monkeypatch, message_id, prefi
         "callbackData": "__custom__", "customText": "typed reply",
     })
     event, = received
-    assert event.text == prefix + "typed reply"
+    assert not prefix or not event.text.startswith(prefix)
+    card = f"answered_card={message_id}" if message_id else "button reply"
+    assert event.text == f"[bgos {card}]\ntyped reply"
 
 
 @pytest.mark.parametrize("callback,tapper,owner,opens", [
@@ -185,7 +388,7 @@ async def test_teach_click_requires_pairing_owner(monkeypatch, callback, tapper,
     })
     assert bool(skill_origins.take_teach_window("011", str(tapper), 101, assistant_id=7)) is opens
     assert len(received) == 1
-    assert received[0].text == "[bgos message_id=100]\nApprove"
+    assert received[0].text == f"[bgos answered_card={received[0].message_id}]\nApprove"
 
 
 async def test_teach_click_origin_error_does_not_drop_tap(monkeypatch):
@@ -633,11 +836,13 @@ async def test_rapid_text_messages_are_batched():
         received.append(event.text)
 
     adapter.handle_message = capture
-    for i, piece in enumerate(("part one. ", "part two. ", "part three.")):
+    pieces = ("part one. ", "part two. ", "part three.")
+    ids = range(1, len(pieces) + 1)
+    for mid, piece in zip(ids, pieces):
         await adapter._handle_inbound({
             "assistant_id": 7,
             "chat_id": 42,
-            "message_id": 1000 + i,
+            "message_id": mid,
             "user_id": "u",
             "text": piece,
             "files": [],
@@ -647,9 +852,8 @@ async def test_rapid_text_messages_are_batched():
     await asyncio.sleep(0.15)
     assert len(received) == 1
     assert received[0] == (
-        "[bgos message_id=1000]\npart one. \n"
-        "[bgos message_id=1001]\npart two. \n"
-        "[bgos message_id=1002]\npart three."
+        f"[bgos message_id={ids[-1]} earlier={ids[0]},{ids[1]}]\n"
+        "part one. \npart two. \npart three."
     )
 
 
@@ -993,7 +1197,9 @@ async def test_different_chats_batched_independently():
 
     adapter.handle_message = capture
     # Two interleaved fragments per chat
+    fragments = {}
     for chat_id, mid in [(1, 100), (2, 200), (1, 101), (2, 201)]:
+        fragments.setdefault(chat_id, []).append(mid)
         await adapter._handle_inbound({
             "assistant_id": 7,
             "chat_id": chat_id,
@@ -1007,8 +1213,8 @@ async def test_different_chats_batched_independently():
     # 2 chats each get 1 dispatch with merged text
     assert len(received) == 2
     by_chat = dict(received)
-    assert by_chat[1] == "[bgos message_id=100]\nfrag \n[bgos message_id=101]\nfrag "
-    assert by_chat[2] == "[bgos message_id=200]\nfrag \n[bgos message_id=201]\nfrag "
+    for chat_id, (first, last) in fragments.items():
+        assert by_chat[chat_id] == f"[bgos message_id={last} earlier={first}]\nfrag \nfrag "
 
 
 async def test_disconnect_cancels_pending_text_batches():

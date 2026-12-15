@@ -266,7 +266,7 @@ async def test_a_persons_row_is_unchanged():
         "message_type": "slash_command", "command_name": "help",
         "command_args": "",
     })
-    assert got[0].text == "[bgos message_id=960]\n/help"
+    assert got[0].text == "/help"
     assert got[0].sender_type is None
     assert got[0].message_type == "slash_command"
 

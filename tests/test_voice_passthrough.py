@@ -98,7 +98,7 @@ async def test_voice_slash_command_passes_through_to_hermes(monkeypatch):
     }
     event = await _dispatch_voice_command(monkeypatch, "tts")
     assert event.message_type == GatewayMessageType.COMMAND
-    assert event.text == "[bgos message_id=100]\n/voice tts"
+    assert event.text == "/voice tts"
     assert event.raw_message.text == "/voice tts"
     assert event.raw_message.command_name == "voice"
     assert event.raw_message.command_args == "tts"
@@ -107,7 +107,7 @@ async def test_voice_slash_command_passes_through_to_hermes(monkeypatch):
 async def test_voice_slash_command_off_passes_through(monkeypatch):
     event = await _dispatch_voice_command(monkeypatch, "off")
     assert event.message_type == GatewayMessageType.COMMAND
-    assert event.text == "[bgos message_id=100]\n/voice off"
+    assert event.text == "/voice off"
     assert event.raw_message.text == "/voice off"
     assert event.raw_message.command_name == "voice"
     assert event.raw_message.command_args == "off"
