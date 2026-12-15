@@ -62,6 +62,9 @@ async def test_resolve_platform_hint_prefers_served_canon(
 
     assert hint.startswith(SERVED + "\n\n")
     assert "[bgos message_id=N]" in hint
+    assert "Only line 1" in hint
+    assert "earlier=A,B" in hint
+    assert "answered_card=N" in hint
     req = mock_bgos_server.last_request("GET", "/api/v1/integrations/capabilities")
     assert req.query["channel"] == "hermes"
     assert req.query["daemonVersion"] == __version__
@@ -115,3 +118,6 @@ def test_resolve_platform_hint_disabled_by_env(monkeypatch):
     monkeypatch.setenv("BGOS_DISABLE_CAPABILITIES_FETCH", "1")
     assert resolve_platform_hint() == BGOS_PLATFORM_HINT
     assert "[bgos message_id=N]" in BGOS_PLATFORM_HINT
+    assert "Only line 1" in BGOS_PLATFORM_HINT
+    assert "earlier=A,B" in BGOS_PLATFORM_HINT
+    assert "answered_card=N" in BGOS_PLATFORM_HINT

@@ -976,7 +976,9 @@ def _capture(adapter: BGOSAdapter) -> list[str]:
 
     async def capture(event) -> None:
         header, separator, body = event.text.partition("\n")
-        assert header == f"[bgos message_id={event.message_id}]"
+        cards = {_CLICK["messageId"], _FRESH_CLICK["messageId"]}
+        field = "answered_card" if int(event.message_id) in cards else "message_id"
+        assert header == f"[bgos {field}={event.message_id}]"
         assert separator
         received.append(body)
 

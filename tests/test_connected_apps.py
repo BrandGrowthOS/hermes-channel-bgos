@@ -320,9 +320,14 @@ async def test_mixed_batch_cannot_borrow_last_senders_access(host, tools, wire, 
     monkeypatch.setattr(BasePlatformAdapter, "handle_message", queue)
     await host.adapter._handle_inbound({**host.row, "sender_user_id": "recipient"})
     await host.adapter._handle_inbound({**host.row, "message_id": host.row["message_id"] + 1})
-    await asyncio.gather(*host.adapter._pending_text_tasks.values())
+    # Changing sender closes the recipient's batch before the owner runs.
     assert answers == [OWNER_ONLY]
     assert wire.requests == []
+    await asyncio.gather(*host.adapter._pending_text_tasks.values())
+    denied, granted = answers
+    assert denied == OWNER_ONLY
+    assert json.loads(granted) == wire.response
+    host.check("GET", "grants")
 
 
 def test_legacy_shim_registers_the_same_tools(monkeypatch):
