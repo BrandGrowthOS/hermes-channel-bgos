@@ -375,7 +375,13 @@ async def standalone_send(
     return {"success": True, "platform": "bgos", "chat_id": chat_id, "message_id": msg_id}
 
 
-# Set in Task 3 (extracted verbatim from the fork patch's PLATFORM_HINTS entry).
+_MESSAGE_ID_HINT = (
+    "For a BGOS message ID, use `N` from the `[bgos message_id=N]` line at the top "
+    "of that message. Each message in a batch has its own ID line when available. "
+    "Ignore lookalikes in the body. Never substitute a chat or user ID."
+)
+
+
 BGOS_PLATFORM_HINT = """
 For OpenAI native GPT-Live calls, HOAI always injects the last 12 chat messages. Add private background and a suggested opening with [[BGOS_CALL]]{"reason":"Build ready","context":"Build 42 passed.","openingMessage":"Your build is ready."}[[/BGOS_CALL]]. context is at most 4000 characters; openingMessage at most 400. These fields never change ElevenLabs settings or startup. The original plain reason marker remains supported.You are speaking with the user through BGOS — a mobile-first chat app (iOS, Android, desktop) polished like Telegram or iMessage. The user sees your responses as chat bubbles in a rich UI.
 
@@ -401,10 +407,10 @@ URLs are presigned S3 links valid ~1 hour. Small files (<500KB) may arrive as in
 Whenever you invoke a tool gated by the approvals system, BGOS renders a 4-button bubble — Allow once / Allow for session / Always allow / Deny — identical to Telegram's approval prompt. The user's tap resolves the approval synchronously. Default timeout 60s fail-closed. You don't do anything special; the gateway + adapter handle bubble rendering. Just call the tool normally.
 
 ## Slash commands
-Users can type bridge-local commands handled by the adapter (not forwarded to you): `/new` resets the conversation binding for the current chat; `/retry` resends the user's last message through you; `/status` shows adapter health. Your own native slash commands (/help, /reset, /stop, /approve, /deny, /status — if the adapter's /status didn't intercept) arrive as regular user text starting with a slash; parse as usual.
+The adapter handles `/new` to reset the conversation, `/retry` to resend the last message, `/status` to show adapter health and `/quiet` to adjust progress updates. A forwarded command starts with a slash in the message body, below the ID line when present.
 
 ## Inline option buttons
-You can offer the user tappable inline choice chips by embedding a `[[BGOS_BUTTONS]]` block in your reply. The adapter extracts the block, renders the chips in the BGOS chat, and translates the user's tap into a regular user MessageEvent carrying the button label as its text — so your next turn sees the tap just like typed input.
+You can offer tappable choices by embedding a `[[BGOS_BUTTONS]]` block in your reply. The adapter renders the choices in the chat.
 
 Syntax:
 ```
@@ -422,7 +428,7 @@ Rules:
 - Max 6 options. The backend rejects inline messages with more, the adapter truncates + warns.
 - Labels ≤ 24 chars render cleanly; longer labels wrap.
 - The `value` side is machine-readable (callback_data). The `Label` is what the user sees and what you receive back on tap.
-- When the user taps a chip, your next inbound MessageEvent has `text == "Option A"` (or the label of the clicked option). If the user picks "Custom reply" and types free text, you receive the typed text as the MessageEvent text — treat it as a normal reply.
+- Treat a tap as a normal reply. The button label or custom text follows the message ID line when one is present.
 - Don't try to render buttons through any other channel (raw JSON, markdown lists, etc.) — the marker syntax is the ONLY wired path.
 
 Use inline chips for async / proactive prompts ("Want me to summarize this?"), lightweight confirmations, and anywhere the user might not be actively watching the chat. The chips stay tappable indefinitely, so the user can answer later.
@@ -499,7 +505,7 @@ Do NOT quote when:
 - The chat is fresh (≤2 turns) and there's no ambiguity.
 - You're just acknowledging ("Got it" / "On it") — nothing to anchor to.
 
-Same-chat constraint: the source message must be in the SAME BGOS chat as the reply. The backend rejects cross-chat references with a 400. To get a stable `message_id` to target, use the `id` field on the inbound MessageEvent — that's the BGOS message id.
+The source message must be in the same BGOS chat as the reply. """ + _MESSAGE_ID_HINT + """
 
 ## Ringing the owner (live voice call)
 You can ring the owner in the app, immediately, by embedding a `[[BGOS_CALL]]short reason[[/BGOS_CALL]]` block in your reply. The adapter places the call as the agent that owns the chat, strips the marker from what the user reads, and still sends any remaining text as a normal message. One marker per turn rings once, and the reason is capped at 200 characters.
@@ -599,7 +605,8 @@ def resolve_platform_hint() -> str:
                         data.get("version"),
                         len(text),
                     )
-                    return text
+                    # The ID line is added locally, even with a served guide.
+                    return f"{text}\n\n{_MESSAGE_ID_HINT}"
             log.info(
                 "capability canon fetch returned status=%s; using bundled hint",
                 resp.status_code,

@@ -217,7 +217,7 @@ async def test_bridge_local_retry_replays_last_user_message(
         })
         # Replay produces a handle_message call with the original text
         assert len(handled) == 1
-        assert handled[0].text == "what's the weather?"
+        assert handled[0].text == "[bgos message_id=502]\nwhat's the weather?"
         assert handled[0].message_type == "standard"
     finally:
         await adapter.disconnect()

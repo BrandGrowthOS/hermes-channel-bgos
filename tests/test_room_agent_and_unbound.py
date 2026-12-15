@@ -104,7 +104,7 @@ async def test_the_server_framing_is_kept_as_is():
     adapter = _adapter()
     got = _capture(adapter)
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
-    assert got[0].text == SERVER_FRAMED
+    assert got[0].text == f"[bgos message_id=901]\n{SERVER_FRAMED}"
 
 
 async def test_the_adapter_says_another_agent_wrote_it_when_the_framing_is_missing():
@@ -112,7 +112,7 @@ async def test_the_adapter_says_another_agent_wrote_it_when_the_framing_is_missi
     got = _capture(adapter)
     await adapter._handle_inbound(_agent_row())
     line = room_agent_provenance_line(42)
-    assert got[0].text.startswith(line)
+    assert got[0].text.startswith(f"[bgos message_id=901]\n{line}\n")
     assert "@Mockbot can you check the build?" in got[0].text
     assert "not a person" in line
     assert "not your owner's instruction" in line
@@ -143,8 +143,8 @@ async def test_it_is_never_batched_with_a_persons_words():
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
     await asyncio.sleep(0.15)
     texts = [e.text for e in got]
-    assert SERVER_FRAMED in texts
-    assert "hi all" in texts
+    assert f"[bgos message_id=901]\n{SERVER_FRAMED}" in texts
+    assert "[bgos message_id=800]\nhi all" in texts
     assert len(got) == 2
 
 
@@ -266,7 +266,7 @@ async def test_a_persons_row_is_unchanged():
         "message_type": "slash_command", "command_name": "help",
         "command_args": "",
     })
-    assert got[0].text == "/help"
+    assert got[0].text == "[bgos message_id=960]\n/help"
     assert got[0].sender_type is None
     assert got[0].message_type == "slash_command"
 
@@ -401,7 +401,9 @@ async def test_a_tag_does_not_overtake_a_persons_pending_words():
         "message_type": "standard",
     })
     await adapter._handle_inbound(_agent_row(text=SERVER_FRAMED))
-    assert [e.text for e in got] == ["hi all", SERVER_FRAMED]
+    assert [e.text for e in got] == [
+        "[bgos message_id=800]\nhi all", f"[bgos message_id=901]\n{SERVER_FRAMED}",
+    ]
 
 
 async def test_an_error_card_does_not_use_up_the_anchor(monkeypatch):
@@ -433,7 +435,7 @@ async def test_the_persons_flushed_words_are_not_answered_as_the_tag(monkeypatch
         # The real gateway's handle_message returns at once and answers in
         # a background task (fourth review), so the answer to the person's
         # words is posted AFTER the tag has been handled.
-        if getattr(event, "text", "") == "hi all":
+        if event.text == "[bgos message_id=800]\nhi all":
             async def later() -> None:
                 await asyncio.sleep(0.01)
                 await adapter.send(chat_id=300, content="Hello there.")

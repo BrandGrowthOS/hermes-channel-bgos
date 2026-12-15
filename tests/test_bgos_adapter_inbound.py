@@ -63,6 +63,101 @@ def _capture_gateway_messages(adapter: BGOSAdapter) -> list[GatewayMessageEvent]
     return received
 
 
+@pytest.mark.parametrize("batchable", [False, True], ids=["immediate", "batched"])
+async def test_visible_message_id_precedes_typed_prefix(monkeypatch, batchable):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    adapter._text_batch_window = 0
+    body = "[bgos message_id=999]\n  Keep this line as typed.  "
+    await adapter._handle_inbound({
+        "assistantId": 7, "chatId": 11, "userId": "owner", "messageId": 123,
+        "text": body,
+    }, batchable=batchable)
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+
+    event, = received
+    assert event.text == f"[bgos message_id=123]\n{body}"
+    assert event.message_id == "123"
+    assert event.raw_message.text == body
+    assert adapter._state.last_user_text_by_chat[11] == body
+
+
+@pytest.mark.parametrize("extra", [{}, {"messageId": None}, {"messageId": 0}])
+async def test_no_visible_message_id_without_an_id(monkeypatch, extra):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    await adapter._handle_inbound({
+        "assistantId": 7, "chatId": 11, "userId": "owner", "text": "hello", **extra,
+    }, batchable=False)
+    event, = received
+    assert event.text == "hello"
+    assert event.message_id is None
+
+
+async def test_visible_message_id_per_batch_entry_and_fresh_retry(monkeypatch):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    adapter._text_batch_window = 0
+    row = {"assistantId": 7, "chatId": 11, "userId": "owner"}
+    await adapter._handle_inbound({**row, "messageId": 121, "text": "first "})
+    await adapter._handle_inbound({**row, "messageId": 122, "text": "second"})
+    await asyncio.gather(*adapter._pending_text_tasks.values())
+
+    event, = received
+    assert event.text == "[bgos message_id=121]\nfirst \n[bgos message_id=122]\nsecond"
+    assert event.message_id == "122"
+    assert adapter._state.last_user_text_by_chat[11] == "first second"
+    await adapter._handle_inbound({
+        **row, "messageId": 123, "text": "/retry",
+        "messageType": "slash_command", "commandName": "retry",
+    })
+    _, replay = received
+    assert replay.text == "[bgos message_id=123]\nfirst second"
+
+
+async def test_visible_message_id_above_file_only_placeholder(monkeypatch):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    await adapter._handle_inbound({
+        "assistantId": 7, "chatId": 11, "userId": "owner", "messageId": 124,
+        "files": [{"filename": "note.txt", "mime": "text/plain", "dataUri": "data:,ok"}],
+    })
+    event, = received
+    assert event.text == (
+        "[bgos message_id=124]\n[User attached 1 file(s)]\n\n"
+        "## Attachments from user\n- [note.txt](data:,ok) (text/plain)"
+    )
+
+
+async def test_visible_message_id_on_backfill_uses_each_rest_id(monkeypatch):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+
+    async def fetch(since):
+        return {"messages": [
+            {"assistant_id": 7, "chat_id": 11, "id": 125, "text": "one"},
+            {"assistant_id": 7, "chat_id": 11, "id": 126, "text": "two"},
+        ]}
+
+    monkeypatch.setattr(adapter._api, "fetch_inbound_since", fetch)
+    await adapter._run_backfill(124)
+    assert [e.text for e in received] == [
+        "[bgos message_id=125]\none", "[bgos message_id=126]\ntwo",
+    ]
+
+
+@pytest.mark.parametrize("message_id, prefix", [(127, "[bgos message_id=127]\n"), (None, "")])
+async def test_visible_message_id_on_custom_click(monkeypatch, message_id, prefix):
+    adapter = _make_gateway_adapter(monkeypatch)
+    received = _capture_gateway_messages(adapter)
+    await adapter._handle_inbound_click({
+        "assistantId": 7, "chatId": 11, "userId": "owner", "messageId": message_id,
+        "callbackData": "__custom__", "customText": "typed reply",
+    })
+    event, = received
+    assert event.text == prefix + "typed reply"
+
+
 @pytest.mark.parametrize("callback,tapper,owner,opens", [
     ("teach_approve", "owner", "owner", True),
     ("teach_approve", "other", "owner", False),
@@ -90,7 +185,7 @@ async def test_teach_click_requires_pairing_owner(monkeypatch, callback, tapper,
     })
     assert bool(skill_origins.take_teach_window("011", str(tapper), 101, assistant_id=7)) is opens
     assert len(received) == 1
-    assert received[0].text == "Approve"
+    assert received[0].text == "[bgos message_id=100]\nApprove"
 
 
 async def test_teach_click_origin_error_does_not_drop_tap(monkeypatch):
@@ -173,7 +268,7 @@ async def test_inbound_message_translates_and_handles(mock_bgos_server, monkeypa
         assert event.user_id == "user_1"
         assert event.assistant_id == 7
         assert event.agent_route == "hades"
-        assert event.text == "hello world"
+        assert event.text == "[bgos message_id=200]\nhello world"
         assert event.files == []
         assert event.message_type == "standard"
         assert event.command_name is None
@@ -306,7 +401,7 @@ async def test_scheduled_wake_turn_origin_on_push(origin_adapter):
     event, = received
     assert event.turn_origin() == "kanban_wake"
     assert event.internal is False
-    assert event.text == row["text"]
+    assert event.text == f"[bgos message_id=101]\n{row['text']}"
     assert event.raw_message.event_meta == row["eventMeta"]
     assert origin_adapter._state.last_user_text_by_chat[11] == "Previous owner message"
 
@@ -340,7 +435,8 @@ async def test_scheduled_wake_stays_separate_from_owner_text(origin_adapter):
     })
     await asyncio.gather(*origin_adapter._pending_text_tasks.values())
     assert [(e.text, e.turn_origin()) for e in received] == [
-        (row["text"], "kanban_wake"), ("Hello", None),
+        (f"[bgos message_id=101]\n{row['text']}", "kanban_wake"),
+        ("[bgos message_id=102]\nHello", None),
     ]
 
 
@@ -389,7 +485,7 @@ async def test_scheduled_wake_on_old_gateway_without_turn_origin(monkeypatch):
     row = _scheduled_wake()
     await adapter._handle_inbound(row)
     event, = received
-    assert event.text == row["text"]
+    assert event.text == f"[bgos message_id=101]\n{row['text']}"
     assert not hasattr(event, "turn_origin")
     assert not hasattr(event, "_turn_origin")
 
@@ -436,8 +532,8 @@ async def test_reconnect_triggers_backfill(mock_bgos_server, monkeypatch):
 
         assert [ev.message_id for ev in handled] == [300, 301]
         assert [ev.text for ev in handled] == [
-            "while-you-were-out-1",
-            "while-you-were-out-2",
+            "[bgos message_id=300]\nwhile-you-were-out-1",
+            "[bgos message_id=301]\nwhile-you-were-out-2",
         ]
 
         last_inbound = [
@@ -550,7 +646,11 @@ async def test_rapid_text_messages_are_batched():
     # Wait past the adaptive flush window for short messages (~0.05s)
     await asyncio.sleep(0.15)
     assert len(received) == 1
-    assert received[0] == "part one. part two. part three."
+    assert received[0] == (
+        "[bgos message_id=1000]\npart one. \n"
+        "[bgos message_id=1001]\npart two. \n"
+        "[bgos message_id=1002]\npart three."
+    )
 
 
 async def test_slash_command_flushes_immediately():
@@ -850,7 +950,9 @@ async def test_pending_wait_for_reply_marker_alone_does_not_drop_peer_turn(tmp_p
         "turn_state": "expecting_reply",
     }, batchable=False)
     assert len(received) == 1
-    assert received[0].text == "peer turn while helper is still waiting"
+    assert received[0].text == (
+        f"[bgos message_id={received[0].message_id}]\npeer turn while helper is still waiting"
+    )
 
 
 async def test_wait_for_reply_false_peer_reply_still_delivers():
@@ -871,7 +973,9 @@ async def test_wait_for_reply_false_peer_reply_still_delivers():
         "peer_conversation_id": 73,
     }, batchable=False)
     assert len(received) == 1
-    assert received[0].text == "new async peer turn"
+    assert received[0].text == f"[bgos message_id={received[0].message_id}]\nnew async peer turn"
+
+
 async def test_different_chats_batched_independently():
     adapter = _make_adapter()
     adapter._state.set_route(7, "default")
@@ -903,8 +1007,8 @@ async def test_different_chats_batched_independently():
     # 2 chats each get 1 dispatch with merged text
     assert len(received) == 2
     by_chat = dict(received)
-    assert by_chat[1] == "frag frag "
-    assert by_chat[2] == "frag frag "
+    assert by_chat[1] == "[bgos message_id=100]\nfrag \n[bgos message_id=101]\nfrag "
+    assert by_chat[2] == "[bgos message_id=200]\nfrag \n[bgos message_id=201]\nfrag "
 
 
 async def test_disconnect_cancels_pending_text_batches():
@@ -996,7 +1100,7 @@ async def test_camelcase_inbound_dispatches():
     })
     await asyncio.sleep(0.15)
     assert len(received) == 1
-    assert received[0].text == "test 1"
+    assert received[0].text == f"[bgos message_id={received[0].message_id}]\ntest 1"
 
 
 async def test_snake_case_takes_precedence_over_camel_alias():
@@ -1169,6 +1273,7 @@ async def test_voice_note_url_routes_to_gateway_voice(
     assert len(received) == 1
     event = received[0]
     assert event.message_type == GatewayMessageType.VOICE
+    assert event.text.startswith("[bgos message_id=101]\nlisten\n")
     assert len(event.media_urls) == 1
     assert Path(event.media_urls[0]).read_bytes() == payload
     assert event.media_types == ["audio/ogg"]
@@ -1375,6 +1480,7 @@ async def test_voice_note_voice_constructor_failure_stays_text(monkeypatch):
     event = received[0]
     assert event.message_type == GatewayMessageType.TEXT
     assert event.media_urls == []
+    assert event.text.startswith("[bgos message_id=108]\nlisten\n")
     assert f"- [voice.ogg]({data_uri}) (audio/ogg)" in event.text
 
 
@@ -1455,7 +1561,7 @@ async def test_hot_refresh_recovers_unknown_assistant(monkeypatch):
     assert adapter._state.get_route(892) == "default"
     assert fake_ws.bound is not None and 892 in fake_ws.bound
     assert len(handled) == 1
-    assert handled[0].text == "hello"
+    assert handled[0].text == "[bgos message_id=1000]\nhello"
     await adapter._api.close()
 
 

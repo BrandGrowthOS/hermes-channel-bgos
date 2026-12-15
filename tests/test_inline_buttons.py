@@ -255,7 +255,7 @@ async def test_inbound_click_synthesizes_message_event(mock_bgos_server, monkeyp
         assert event.assistant_id == 7
         assert event.agent_route == "hades"
         # Agent sees the button's visible LABEL as the user's reply.
-        assert event.text == "Yes"
+        assert event.text == "[bgos message_id=500]\nYes"
     finally:
         await adapter.disconnect()
 
@@ -298,7 +298,7 @@ async def test_inbound_click_custom_sentinel_uses_custom_text(
         await asyncio.sleep(0.2)
         assert len(handled) == 1
         # Custom sentinel means we prefer the typed text over the button text.
-        assert handled[0].text == "I typed this myself"
+        assert handled[0].text == "[bgos message_id=501]\nI typed this myself"
     finally:
         await adapter.disconnect()
 

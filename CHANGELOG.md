@@ -2,6 +2,10 @@
 
 Older releases are described in the README sections named after their version.
 
+## 0.32.5 (unreleased)
+
+- Each incoming message with a BGOS ID now starts with `[bgos message_id=N]` in the text the agent sees. Messages delivered together keep their own IDs in order.
+
 ## 0.32.4 (unreleased)
 
 - HOAI scheduled wakes now reach Hermes 1.0 as unattended turns, so its default approvals block risky writes such as merging a pull request or pushing to main.

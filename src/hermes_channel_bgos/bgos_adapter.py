@@ -940,6 +940,13 @@ def frame_room_agent_text(text: str, sender_assistant_id: int | None) -> str:
     return f"{room_agent_provenance_line(sender_assistant_id)}\n{text or ''}"
 
 
+def _with_message_id(text: str, message_id: int | str | None) -> str:
+    """Only the event supplies the ID. A matching line in the body is user text."""
+    if not message_id:
+        return text
+    return f"[bgos message_id={message_id}]\n{text}"
+
+
 def _normalize_inbound_payload(data: dict) -> dict:
     """Translate camelCase WS event keys to the snake_case shape the
     adapter was originally written for.
@@ -1043,7 +1050,7 @@ class MessageEvent:
 
     platform: str
     chat_id: int
-    message_id: int
+    message_id: int | None
     user_id: str
     assistant_id: int
     agent_route: str
@@ -1064,13 +1071,17 @@ class MessageEvent:
     app_owner_id: str | None = None
     app_prompt: tuple[str, tuple, tuple] | None = None
 
+    @property
+    def gateway_message_id(self) -> str | None:
+        return str(self.message_id) if self.message_id is not None else None
+
     @classmethod
     def from_ws(cls, data: dict, *, agent_route: str) -> "MessageEvent":
         return cls(
             platform="bgos",
             app_owner_id=app_owner_from_inbound(data),
             chat_id=data["chat_id"],
-            message_id=data["message_id"],
+            message_id=_positive_int_or_none(data.get("message_id")),
             user_id=data.get("user_id", ""),
             assistant_id=data["assistant_id"],
             agent_route=agent_route,
@@ -1734,7 +1745,7 @@ class BGOSAdapter(BasePlatformAdapter):
         self._text_batch_window: float = 0.6
         # Keyed by (chat id, assistant id): a message addressed to two agents in
         # one chat arrives as one event per agent, and each must be its own batch.
-        self._pending_text_batches: dict[tuple[int, int | None], dict[str, Any]] = {}
+        self._pending_text_batches: dict[tuple[int, int | None], list[MessageEvent]] = {}
         self._pending_text_tasks: dict[tuple[int, int | None], asyncio.Task] = {}
         # Hard cap for a single outbound message body. Messages longer
         # than this get split into multiple chunks with `(i/N)`
@@ -6727,7 +6738,7 @@ class BGOSAdapter(BasePlatformAdapter):
         # from typed text even when the row lacks messageType.
         scheduled_wake = _is_scheduled_wake(data)
         if batchable and not scheduled_wake and self._should_batch_event(event):
-            self._enqueue_text_batch(event=event, text=agent_visible_text)
+            self._enqueue_text_batch(event)
             return
 
         # Keep the retry cache populated so the /retry bridge-local can
@@ -6740,6 +6751,10 @@ class BGOSAdapter(BasePlatformAdapter):
             and not scheduled_wake  # /retry replays text without its origin
         ):
             self._state.last_user_text_by_chat[event.chat_id] = agent_visible_text
+
+        # Add the header after empty-row filtering and caching. A retry has
+        # its own delivery ID and must not replay an earlier header.
+        agent_visible_text = _with_message_id(agent_visible_text, event.message_id)
 
         # Hermes's handle_message expects a gateway-native MessageEvent with
         # a SessionSource `source` attribute (BasePlatformAdapter inspects
@@ -6798,7 +6813,7 @@ class BGOSAdapter(BasePlatformAdapter):
                     text=agent_visible_text,
                     message_type=msg_type,
                     source=source,
-                    message_id=str(event.message_id),
+                    message_id=event.gateway_message_id,
                     raw_message=event,
                     internal=internal_turn,
                 )
@@ -6814,7 +6829,7 @@ class BGOSAdapter(BasePlatformAdapter):
                     text=agent_visible_text,
                     message_type=_GatewayMessageType.TEXT,
                     source=source,
-                    message_id=str(event.message_id),
+                    message_id=event.gateway_message_id,
                     raw_message=event,
                     internal=internal_turn,
                 )
@@ -6863,13 +6878,8 @@ class BGOSAdapter(BasePlatformAdapter):
             and not event.files
         )
 
-    def _enqueue_text_batch(
-        self,
-        *,
-        event: "MessageEvent",
-        text: str,
-    ) -> None:
-        """Append `text` to the per-chat batch buffer and (re)schedule a
+    def _enqueue_text_batch(self, event: MessageEvent) -> None:
+        """Keep each plain-text row with its ID and (re)schedule a
         deferred flush. Window adapts to the LAST chunk's length:
           ≤320 chars → ≤0.24s flush (user is still typing)
           ≤1024 chars → ≤0.4s flush (mid-paragraph)
@@ -6878,23 +6888,15 @@ class BGOSAdapter(BasePlatformAdapter):
         Mirrors gateway/platforms/telegram.py:3803-3859.
         """
         chat_key = (event.chat_id, getattr(event, "assistant_id", None))
-        batch = self._pending_text_batches.get(chat_key)
-        if batch is None:
-            batch = {
-                "event": event,  # latest event metadata wins
-                "texts": [text],
-            }
-            self._pending_text_batches[chat_key] = batch
-        else:
-            batch["texts"].append(text)
-            if batch["event"].app_owner_id != event.app_owner_id:
-                event.app_owner_id = None
-            batch["event"] = event  # latest message_id / user_id wins
+        batch = self._pending_text_batches.setdefault(chat_key, [])
+        if batch and batch[-1].app_owner_id != event.app_owner_id:
+            event.app_owner_id = None
+        batch.append(event)
         log.debug(
-            "bgos batch.enqueue chat=%d msg=%d fragments_now=%d "
+            "bgos batch.enqueue chat=%d msg=%s fragments_now=%d "
             "last_chunk_len=%d total_len=%d",
-            event.chat_id, event.message_id, len(batch["texts"]),
-            len(text), sum(len(t) for t in batch["texts"]),
+            event.chat_id, event.message_id, len(batch),
+            len(event.text), sum(len(row.text) for row in batch),
         )
 
         # Cancel any pending flush — we'll schedule a fresh one with the
@@ -6903,8 +6905,7 @@ class BGOSAdapter(BasePlatformAdapter):
         if existing is not None and not existing.done():
             existing.cancel()
 
-        last_chunk = batch["texts"][-1]
-        n = len(last_chunk)
+        n = len(event.text)
         if n >= 4000:
             window = 1.0
         elif n <= 320:
@@ -6929,12 +6930,14 @@ class BGOSAdapter(BasePlatformAdapter):
         if batch is None:
             return
         self._pending_text_tasks.pop(chat_key, None)
-        event = batch["event"]
-        merged = "".join(batch["texts"])
+        # The latest row still supplies the gateway metadata. Render each
+        # delivery separately so its header starts on a fresh line.
+        event = batch[-1]
+        merged = "\n".join(_with_message_id(row.text, row.message_id) for row in batch)
         log.debug(
-            "bgos batch.flush chat=%d msg=%d fragments=%d merged_len=%d "
+            "bgos batch.flush chat=%d msg=%s fragments=%d merged_len=%d "
             "window=%.3f",
-            event.chat_id, event.message_id, len(batch["texts"]),
+            event.chat_id, event.message_id, len(batch),
             len(merged), window,
         )
 
@@ -6965,7 +6968,7 @@ class BGOSAdapter(BasePlatformAdapter):
 
         # Update the retry cache with the merged text so /retry replays
         # the full message rather than just the last fragment.
-        self._state.last_user_text_by_chat[event.chat_id] = merged
+        self._state.last_user_text_by_chat[event.chat_id] = "".join(row.text for row in batch)
         batch_assistant_id = self._int_or_none(getattr(event, "assistant_id", None))
         # Now dispatch through the same gateway-event wrapping path as the
         # synchronous case. Wrap in try/except so a downstream handle_message
@@ -6993,7 +6996,7 @@ class BGOSAdapter(BasePlatformAdapter):
                     text=merged,
                     message_type=_GatewayMessageType.TEXT,  # type: ignore[attr-defined]
                     source=source,
-                    message_id=str(event.message_id),
+                    message_id=event.gateway_message_id,
                     raw_message=event,
                     internal=is_backfill,
                 )
@@ -7544,6 +7547,7 @@ class BGOSAdapter(BasePlatformAdapter):
                 )
 
         # Wrap into a gateway-native MessageEvent when Hermes is installed.
+        message_id = _positive_int_or_none(message_id)
         if _GatewayMessageEvent is not None and _GatewayMessageType is not None:
             try:
                 source = self.build_source(  # type: ignore[attr-defined]
@@ -7557,7 +7561,7 @@ class BGOSAdapter(BasePlatformAdapter):
                 )
                 return
             self._stamp_source_profile(source, route)
-            gateway_event = _GatewayMessageEvent(
+            event = _GatewayMessageEvent(
                 text=text,
                 message_type=_GatewayMessageType.TEXT,  # type: ignore[attr-defined]
                 source=source,
@@ -7565,26 +7569,21 @@ class BGOSAdapter(BasePlatformAdapter):
                 raw_message=data,
                 internal=False,
             )
-            await self._hand_over(
-                gateway_event, click_chat_key, self._int_or_none(assistant_id),
+        else:
+            event = MessageEvent(
+                platform="bgos",
+                chat_id=int(chat_id) if isinstance(chat_id, int) else 0,
+                message_id=message_id,
+                user_id=str(user_id),
+                assistant_id=int(assistant_id),
+                agent_route=route,
+                text=text,
+                files=[],
+                message_type="standard",
+                command_name=None,
+                command_args=None,
             )
-            return
-
-        # Test path (no gateway) — pass a flat MessageEvent with the bits
-        # tests usually inspect.
-        event = MessageEvent(
-            platform="bgos",
-            chat_id=int(chat_id) if isinstance(chat_id, int) else 0,
-            message_id=int(message_id) if isinstance(message_id, int) else 0,
-            user_id=str(user_id),
-            assistant_id=int(assistant_id),
-            agent_route=route,
-            text=text,
-            files=[],
-            message_type="standard",
-            command_name=None,
-            command_args=None,
-        )
+        event.text = _with_message_id(event.text, event.message_id)
         await self._hand_over(
             event, click_chat_key, self._int_or_none(assistant_id),
         )
@@ -7702,8 +7701,7 @@ class BGOSAdapter(BasePlatformAdapter):
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
-            # Normalize REST → WS field name so _handle_inbound's assumption
-            # (data["message_id"]) holds regardless of source.
+            # Normalize the REST ID before cursor checks and event creation.
             if "message_id" not in msg and "id" in msg:
                 msg = {**msg, "message_id": msg["id"]}
             normalized.append(msg)
