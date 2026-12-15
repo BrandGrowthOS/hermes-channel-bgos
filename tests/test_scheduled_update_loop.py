@@ -975,7 +975,10 @@ def _capture(adapter: BGOSAdapter) -> list[str]:
     received: list[str] = []
 
     async def capture(event) -> None:
-        received.append(event.text)
+        header, separator, body = event.text.partition("\n")
+        assert header == f"[bgos message_id={event.message_id}]"
+        assert separator
+        received.append(body)
 
     adapter.handle_message = capture  # type: ignore[method-assign]
     return received

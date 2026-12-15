@@ -60,7 +60,8 @@ async def test_resolve_platform_hint_prefers_served_canon(
     # Run the sync fetch off the loop so the async mock server can answer it.
     hint = await asyncio.get_event_loop().run_in_executor(None, resolve_platform_hint)
 
-    assert hint == SERVED
+    assert hint.startswith(SERVED + "\n\n")
+    assert "[bgos message_id=N]" in hint
     req = mock_bgos_server.last_request("GET", "/api/v1/integrations/capabilities")
     assert req.query["channel"] == "hermes"
     assert req.query["daemonVersion"] == __version__
@@ -113,3 +114,4 @@ def test_resolve_platform_hint_disabled_by_env(monkeypatch):
     monkeypatch.setenv("BGOS_BACKEND_URL", "http://127.0.0.1:9")  # would fail if hit
     monkeypatch.setenv("BGOS_DISABLE_CAPABILITIES_FETCH", "1")
     assert resolve_platform_hint() == BGOS_PLATFORM_HINT
+    assert "[bgos message_id=N]" in BGOS_PLATFORM_HINT

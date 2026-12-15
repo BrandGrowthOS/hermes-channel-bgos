@@ -82,7 +82,7 @@ async def test_full_pair_then_message_round_trip(mock_bgos_server):
     posts = [r for r in mock_bgos_server.requests
              if r.method == "POST" and r.path == "/api/v1/messages"]
     assert len(posts) == 1
-    assert posts[-1].json_body["text"] == "echo: hi"
+    assert posts[-1].json_body["text"] == "echo: [bgos message_id=200]\nhi"
     assert posts[-1].headers["X-BGOS-Pairing"] == "pair_xyz"
 
 
@@ -272,7 +272,10 @@ async def test_retry_replay_flows_to_agent(mock_bgos_server, monkeypatch):
 
     # Two handle_message calls: original + replay
     texts = [ev.text for ev in handled]
-    assert texts == ["what's the weather?", "what's the weather?"]
+    assert texts == [
+        "[bgos message_id=100]\nwhat's the weather?",
+        "[bgos message_id=101]\nwhat's the weather?",
+    ]
 
 
 async def test_reconnect_backfill_replays_missed_messages(mock_bgos_server, monkeypatch):
@@ -393,8 +396,8 @@ async def test_multi_assistant_routing(mock_bgos_server, monkeypatch):
     _seed_whoami(
         mock_bgos_server,
         assistants=[
-            {"assistant_id": 7, "agent_route": "hades"},
-            {"assistant_id": 8, "agent_route": "ramy"},
+            {"assistant_id": 7, "agent_route": "route-1"},
+            {"assistant_id": 8, "agent_route": "route-2"},
         ],
     )
 
@@ -414,12 +417,12 @@ async def test_multi_assistant_routing(mock_bgos_server, monkeypatch):
 
         await mock_bgos_server.emit_to_room(
             "assistant:7", "inbound_message",
-            {"chat_id": 11, "message_id": 1, "text": "to hades",
+            {"chat_id": 11, "message_id": 1, "text": "first",
              "user_id": "u", "assistant_id": 7, "message_type": "standard"},
         )
         await mock_bgos_server.emit_to_room(
             "assistant:8", "inbound_message",
-            {"chat_id": 12, "message_id": 2, "text": "to ramy",
+            {"chat_id": 12, "message_id": 2, "text": "second",
              "user_id": "u", "assistant_id": 8, "message_type": "standard"},
         )
         await asyncio.sleep(0.3)
@@ -427,7 +430,10 @@ async def test_multi_assistant_routing(mock_bgos_server, monkeypatch):
         await adapter.disconnect()
 
     by_route = {ev.agent_route: ev.text for ev in handled}
-    assert by_route == {"hades": "to hades", "ramy": "to ramy"}
+    assert by_route == {
+        "route-1": "[bgos message_id=1]\nfirst",
+        "route-2": "[bgos message_id=2]\nsecond",
+    }
 
 
 async def test_a2a_reply_uses_chat_owner_not_addressed_assistant(mock_bgos_server, monkeypatch):
@@ -453,10 +459,13 @@ async def test_a2a_reply_uses_chat_owner_not_addressed_assistant(mock_bgos_serve
         base_url=mock_bgos_server.url, pairing_token="pair_xyz",
     ))
 
+    sent = asyncio.Event()
+
     async def fake_handle(event: MessageEvent) -> None:
         source = getattr(event, "source", None)
         chat_id = getattr(event, "chat_id", None) or getattr(source, "chat_id")
         await adapter.send(chat_id=chat_id, content=f"ack: {event.text}")
+        sent.set()
 
     monkeypatch.setattr(adapter, "handle_message", fake_handle)
 
@@ -468,7 +477,7 @@ async def test_a2a_reply_uses_chat_owner_not_addressed_assistant(mock_bgos_serve
             "assistant:894", "inbound_message",
             {
                 "chatId": 950,
-                "messageId": 8667,
+                "messageId": 123,
                 "text": "Synthetic peer inbound test",
                 "userId": "user_1",
                 "assistantId": 894,
@@ -477,7 +486,7 @@ async def test_a2a_reply_uses_chat_owner_not_addressed_assistant(mock_bgos_serve
                 "turnState": "expecting_reply",
             },
         )
-        await asyncio.sleep(0.35)
+        await asyncio.wait_for(sent.wait(), timeout=3.0)
     finally:
         await adapter.disconnect()
 
@@ -488,7 +497,9 @@ async def test_a2a_reply_uses_chat_owner_not_addressed_assistant(mock_bgos_serve
     assert len(posts) == 1
     assert posts[0].json_body["chatId"] == 950
     assert posts[0].json_body["assistantId"] == 872
-    assert posts[0].json_body["text"] == "ack: Synthetic peer inbound test"
+    assert posts[0].json_body["text"] == (
+        "ack: [bgos message_id=123]\nSynthetic peer inbound test"
+    )
 
 
 async def test_empty_standard_inbound_is_dropped_after_cursor_advances(mock_bgos_server, monkeypatch):

@@ -248,7 +248,7 @@ async def test_inbound_with_no_files_unchanged(mock_bgos_server, monkeypatch):
         # for short text); wait past the window before asserting.
         await asyncio.sleep(0.35)
         assert len(handled) == 1
-        assert handled[0].text == "just text"
+        assert handled[0].text == "[bgos message_id=601]\njust text"
         assert "Attachments" not in handled[0].text
     finally:
         await adapter.disconnect()
