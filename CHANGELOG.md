@@ -4,13 +4,15 @@ Older releases are described in the README sections named after their version.
 
 ## 0.32.7 (unreleased)
 
-- A message sent while a gateway update question waits is kept and answered later. Before, a message from anyone but the pairing owner was dropped until the question was gone (up to 30 minutes). Now it is held and handed to the agent once, in order, after the question is answered, declined or times out. Each waits for the turn before it to end, so none cuts another one short. If the next question opens first, the rest waits for that one too.
-- A held message is never the answer, whoever wrote it. Only the owner's typed message, and the owner's tap or custom text on the question's own card, answer it. A file, a `/retry`, or a tap on another card is held, also from the owner.
+- A message sent while a gateway update question waits is kept and answered later. Before, a message from anyone but the pairing owner was dropped until the question was gone (up to 30 minutes). Now it is held and handed to the agent once, after the question is answered, declined or times out. Held messages go in one by one, in their own order. Each waits for the running turn to end, so a held message never cuts a turn short. If the next question opens first, the rest waits for that one too.
+- Once no question is open, new messages reach the agent at once, as always, also while held ones still wait. They can therefore overtake held ones, and can interrupt a running turn as before.
+- A held message is never the answer, whoever wrote it. Only the owner's typed message, and the owner's tap or custom text on the question's own card, answer it. A file, a `/retry`, or a tap on another card is held, also from the owner. What the owner wrote before the question was asked is no answer either, and Yes or No on an older card does not answer a newer question.
 - What the owner writes right after an answer is kept as well. Before, it was lost when Hermes had not read the answer yet.
-- A held `/approve` or `/deny` reaches the agent as words, so it cannot approve a command that asks later. Other held commands run when they are handed over. Once the question is gone, new commands and replies to a question of the running turn go in at once.
+- A held `/approve`, `/deny` or other command that Hermes reads as a confirmation (`/yes`, `/no`, `/ok`, `/confirm`, `/once`, `/always`, `/remember`, `/cancel`, `/nevermind`) reaches the agent as words, so it cannot approve something that asks later. `/retry` does not repeat it. Other held commands run when they are handed over.
+- A reply to a question of the running turn, written while the update question was open, goes in as soon as the update question is gone, because that turn waits for it.
 - Only the session that was asked waits. Other chats, and other agents with a session of their own, go on. `/new`, `/status` and `/quiet` are still answered at once.
-- On a restart a held message is not lost. It is not acknowledged: its agent's cursor is not moved for it and its id is kept in `bgos_pending_unknown.json`, so the next process fetches it again. That record lasts one hour and 50 records are kept. A held tap is push only, so it is kept in `bgos_held_taps.json` until it is handed over.
-- At most 25 messages and taps wait per session. A newer one past that is dropped and logged as a warning.
+- A held message survives a restart. Its id is kept in `bgos_pending_unknown.json` for up to a day, so the next process fetches it again. At most 1000 such records are kept; past that the oldest goes. After a restart these messages go in like any others missed meanwhile, or wait again if the question is asked again. Two exceptions: the text a held `/retry` repeats is not kept over a restart, nor are words that a busy Hermes had already joined to somebody's answer. A held tap is push only, so what the agent needs of it is kept in `bgos_held_taps.json` until it is handed over.
+- At most 25 messages and taps wait per session. While the question is open, a newer one past that is dropped and logged as a warning. With no question open this limit does not apply.
 
 ## 0.32.6 (unreleased)
 

@@ -51,6 +51,10 @@ MAX_PENDING = 50
 PENDING_TTL_SECONDS = 3600.0
 PENDING_TOMBSTONE_SECONDS = 86400.0
 MAX_TOMBSTONES = 200
+# Records of rows an update question holds (0.32.7) are counted apart and hold
+# until they are pruned: the agent is known and its cursor has moved on, so the
+# record alone brings the row back after a restart.
+MAX_HELD_PENDING = 1000
 
 
 def _is_cursor(value: object) -> bool:
@@ -83,6 +87,7 @@ class AgentCursors:
     # A record holds for PENDING_TTL_SECONDS. An expired one stays as a
     # tombstone (not counted) so the poll cannot start a new hour for the same
     # row every time it is served again.
+    # A row held for an update question has a record too, marked `held`.
 
     @staticmethod
     def _age(e: dict, now: float) -> float:
@@ -90,6 +95,10 @@ class AgentCursors:
         (the clock stepped back, or is not synced yet at boot) counts as now.
         The stored time itself is never rewritten with that clamp."""
         return now - min(e["at"], now)
+
+    @classmethod
+    def _holds(cls, e: dict, now: float) -> bool:
+        return "held" in e or cls._age(e, now) <= PENDING_TTL_SECONDS
 
     def _read_pending(self) -> list[dict]:
         """Every record not yet pruned, with its stored time as written."""
@@ -110,6 +119,8 @@ class AgentCursors:
             ):
                 rec = {"id": e["id"], "assistant_id": e["assistant_id"],
                        "at": float(e["at"])}
+                if e.get("held") is True:
+                    rec["held"] = True
                 if self._age(rec, now) <= PENDING_TOMBSTONE_SECONDS:
                     out.append(rec)
         return out
@@ -117,8 +128,7 @@ class AgentCursors:
     def _load_pending(self) -> list[dict]:
         """The records that still hold (not expired)."""
         now = time.time()
-        return [e for e in self._read_pending()
-                if self._age(e, now) <= PENDING_TTL_SECONDS]
+        return [e for e in self._read_pending() if self._holds(e, now)]
 
     def _write_pending(self, entries: list[dict]) -> None:
         try:
@@ -131,22 +141,31 @@ class AgentCursors:
         except OSError:
             log.warning("could not persist bgos_pending_unknown.json")
 
-    def record_pending(self, assistant_id: int, message_id: int) -> None:
-        """Remember a row left unconsumed because its agent is not known yet.
-        A row already recorded (held or expired) is not recorded again."""
+    def record_pending(
+        self, assistant_id: int, message_id: int, *, held: bool = False,
+    ) -> None:
+        """Remember a row left unconsumed because its agent is not known yet,
+        or because an update question holds it (`held`). A row already
+        recorded (held or expired) is not recorded again."""
         if not _is_cursor(message_id) or message_id <= 0:
             return
         entries = self._read_pending()
-        if any(e["id"] == message_id and e["assistant_id"] == assistant_id
-               for e in entries):
-            return
-        entries.append({"id": message_id, "assistant_id": assistant_id,
-                        "at": time.time()})
+        known = next((e for e in entries if e["id"] == message_id
+                      and e["assistant_id"] == assistant_id), None)
+        if known is not None:
+            if not held or "held" in known:
+                return
+            entries.remove(known)
+        entry = {"id": message_id, "assistant_id": assistant_id, "at": time.time()}
+        entries.append({**entry, "held": True} if held else entry)
         now = time.time()
-        live = [e for e in entries if self._age(e, now) <= PENDING_TTL_SECONDS]
-        for old in live[:-MAX_PENDING]:  # oldest live records beyond the bound
-            entries.remove(old)
-        self._write_pending(entries[-MAX_TOMBSTONES:])
+        for_update = [e for e in entries if "held" in e]
+        others = [e for e in entries if "held" not in e]
+        live = [e for e in others if self._holds(e, now)]
+        # The oldest beyond each bound.
+        for old in live[:-MAX_PENDING]:
+            others.remove(old)
+        self._write_pending(others[-MAX_TOMBSTONES:] + for_update[-MAX_HELD_PENDING:])
 
     def clear_pending(self, assistant_id: int, message_id: int) -> None:
         """The row was consumed: release the hold it had on the poll window."""
@@ -174,13 +193,18 @@ class AgentCursors:
         if len(kept) != len(entries):
             self._write_pending(kept)
 
+    def has_record(self, assistant_id: int | None, message_id: int | None) -> bool:
+        """The row was left waiting before, whether or not that still holds."""
+        return any(e["id"] == message_id and e["assistant_id"] == assistant_id
+                   for e in self._read_pending())
+
     def is_expired_pending(self, assistant_id: int, message_id: int) -> bool:
         """A record of this row exists and its hold has ended: the row was
         given up on, so nothing may be held back for it any more."""
         now = time.time()
         return any(
             e["id"] == message_id and e["assistant_id"] == assistant_id
-            and self._age(e, now) > PENDING_TTL_SECONDS
+            and not self._holds(e, now)
             for e in self._read_pending()
         )
 

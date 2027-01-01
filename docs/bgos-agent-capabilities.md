@@ -176,7 +176,7 @@ Two kinds:
 Adapter intercepts these before `handle_message` is called. Agent never sees them.
 
 **Native** (agent's own slash commands):
-- The adapter forwards command rows and any body starting with `/` unchanged, outside text batches. Replies to a pending `/update` prompt also stay plain so the gateway can read the answer.
+- The adapter forwards command rows and any body starting with `/` unchanged, outside text batches. Replies to a pending `/update` prompt also stay plain so the gateway can read the answer. One exception: an `/approve`, `/deny` or other confirm command that had to wait for an update question arrives as words below a `[bgos ...]` header, and approves nothing.
 - Message arrives with `message_type='slash_command'` + `command_name` + `command_args` fields parsed out.
 
 **Agents should:** declare their native slash-command catalog at plugin connect time via `PUT /integrations/assistants/:id/commands` (shape: `[{command, description, scope: "all"}, ...]`). The BGOS frontend's slash picker reads this and auto-suggests.

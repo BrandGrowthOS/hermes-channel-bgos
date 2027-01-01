@@ -321,6 +321,12 @@ async def test_gateway_update_reply_is_plain_for_pending_session_only(
         })
     runner._update_prompt_pending[str(chat)] = True
     await asyncio.gather(*adapter._pending_text_tasks.values())
+    if not pending_at_intake:
+        # Typed before the question was asked: it waits and is no answer.
+        normal, = received
+        assert normal.text == f"[bgos message_id={normal.message_id}]\nyes"
+        await adapter._stop_held_updates()
+        return
     reply, normal = received
     assert reply.text == "yes"
     assert normal.text == f"[bgos message_id={normal.message_id}]\nyes"
@@ -346,7 +352,7 @@ async def test_gateway_update_button_is_plain(gateway_inbox):
         _update_prompt_pending={str(row["chatId"]): True},
     )
     # The card the question was posted as; a tap on any other one is held.
-    adapter._update_card_by_chat[row["chatId"]] = row["chatId"] + 1
+    adapter._update_cards[str(row["chatId"])] = row["chatId"] + 1
     await adapter._handle_inbound_click({
         **row, "messageId": row["chatId"] + 1, "buttonText": "Yes",
     })
