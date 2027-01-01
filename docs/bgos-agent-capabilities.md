@@ -561,7 +561,7 @@ Hermes agents learn about BGOS via a `PLATFORM_HINTS` entry in `agent/prompt_bui
 - **In-place approval bubble edits**, clicking an approval button replaces the buttons with `✅ Approved once by <user>` (or `🔒 Approved permanently` / `❌ Denied` etc.). Bypasses the 1.5s edit throttle so the resolution lands immediately.
 - **Per-user callback authorization**, same gate as inbound text. Fail-closed; operators set `BGOS_ALLOW_ALL_USERS=true` or `BGOS_ALLOWED_USERS=<csv>`.
 - **`send_slash_confirm` 3-button UI**, Approve Once / Always 🔒 / Cancel for slash commands that need explicit ack (current caller: `/reload-mcp`). Callback `sc:<choice>:<confirm_id>`.
-- **`send_update_prompt`**, only the pairing owner can answer. The buttons send `y` and `n`. While an update prompt is pending, the gateway treats input in that session as an answer. The adapter ignores messages from other people and messages without a verified writer.
+- **`send_update_prompt`**, only the pairing owner can answer. The buttons send `y` and `n`. While an update prompt is pending, the gateway treats input in that session as an answer. The adapter therefore holds messages from other people, messages without a verified writer, files and taps on other cards, and hands them to the agent in order once the prompt is gone (at most 25 per session).
 - **Long-message splitting**, auto-chunked at ~10K chars with `(i/N)` continuation suffixes; buttons + reply-to attach to chunk 1 only.
 - **`format_message` MDv2 escape stripping**, Telegram-tuned prompt-emitted escapes (`\,` `\!` `\.` etc.) cleaned; CommonMark escapes (`\*` `\_` `\[` `\(`) preserved.
 - **`send_multiple_images`**, up to 10 images into a single multi-file POST.

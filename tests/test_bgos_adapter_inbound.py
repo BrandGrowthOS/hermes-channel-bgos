@@ -345,6 +345,8 @@ async def test_gateway_update_button_is_plain(gateway_inbox):
         _session_key_for_source=lambda source: source["chat_id"],
         _update_prompt_pending={str(row["chatId"]): True},
     )
+    # The card the question was posted as; a tap on any other one is held.
+    adapter._update_card_by_chat[row["chatId"]] = row["chatId"] + 1
     await adapter._handle_inbound_click({
         **row, "messageId": row["chatId"] + 1, "buttonText": "Yes",
     })
