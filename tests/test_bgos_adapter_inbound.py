@@ -127,7 +127,8 @@ async def test_update_choice_uses_callback_value(update_inbox, choice, label):
         **row, "messageId": row["chatId"] + 1,
         "buttonText": label, "callbackData": f"update_prompt:{choice}",
     })
-    assert [event.text for event in received] == [choice]
+    # The form Hermes gives to the update question before anything else.
+    assert [event.text for event in received] == [{"y": "/approve", "n": "/deny"}[choice]]
 
 
 async def test_update_choice_ignored_after_prompt_closes(update_inbox):
@@ -233,12 +234,12 @@ async def test_update_owner_only_at_gateway_intake(gateway_inbox, monkeypatch):
     reply.text += "\nother words"
     await adapter._message_handler(reply)
     assert taken == []
-    reply.text = "y"
+    reply.text = "/approve"
     await adapter._message_handler(reply)
-    assert taken == ["y"]
+    assert taken == ["/approve"]
     runner._update_prompt_pending.clear()
     await adapter._message_handler(reply)
-    assert taken == ["y"]
+    assert taken == ["/approve"]
     await adapter._message_handler(queued)
     assert taken[-1] == queued.text
 
@@ -328,7 +329,7 @@ async def test_gateway_update_reply_is_plain_for_pending_session_only(
         await adapter._stop_held_updates()
         return
     reply, normal = received
-    assert reply.text == "yes"
+    assert reply.text == "/approve"
     assert normal.text == f"[bgos message_id={normal.message_id}]\nyes"
 
 
@@ -356,7 +357,7 @@ async def test_gateway_update_button_is_plain(gateway_inbox):
     await adapter._handle_inbound_click({
         **row, "messageId": row["chatId"] + 1, "buttonText": "Yes",
     })
-    assert [event.text for event in received] == ["Yes"]
+    assert [event.text for event in received] == ["/approve"]
 
 
 async def test_gateway_typed_header_cannot_match_batch_bytes(gateway_inbox):

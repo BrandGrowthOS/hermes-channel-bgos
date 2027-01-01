@@ -15,7 +15,6 @@ import asyncio
 import base64
 import contextlib
 import contextvars
-import copy
 import importlib
 import itertools
 from bisect import insort
@@ -85,7 +84,7 @@ from .peer_marker import (
 )
 from .config import BgosConfig, choose_pairing_token, redact_token
 from .connected_apps import AppTurn, app_owner_from_inbound, app_turn
-from .cursors import AgentCursors, BACKEND_PAGE_SIZE
+from .cursors import AgentCursors, BACKEND_PAGE_SIZE, PENDING_TOMBSTONE_SECONDS
 from .doctor import run_checks
 from .missions_bridge import MissionLane, classify_goal_line
 from .quiet_mode import (
@@ -876,6 +875,9 @@ _HELD_TAGS_MAX = 10
 # at most 32 follow ups for a busy session, so all of them fit there too when
 # turns cannot be seen.
 _HELD_UPDATE_MAX = 25
+# So long an answer to the update question counts as on its way. Should it get
+# lost, the owner can answer again after that.
+_UPDATE_ANSWER_S = 10.0
 
 # THE AGENT A TURN SPEAKS AS. One pairing can serve two agents seated in the
 # same group (one gateway, multiplexed profiles), and the chat's latest
@@ -1008,18 +1010,18 @@ class _HeldForUpdate:
     # Message ids grow with time. A tap has none of its own: it goes after
     # the newest message seen when it came in.
     order: tuple[int, int]
-    send: Callable[[], Any]
+    event: Any
+    chat_id: int | None
+    assistant_id: int | None
     rows: tuple[tuple[int, int], ...] = ()
     tap: dict | None = None
-    # The question of the running turn (clarify) a person wrote this under.
-    asked: Any = None
 
 
 # All of a tap that _handle_inbound_click needs after a restart. The file it is
 # kept in holds nothing else of the payload.
 _TAP_FIELDS = (
     "assistantId", "chatId", "userId", "messageId", "callbackData", "buttonText",
-    "customText", "humanPrincipal", "_bgos_after", "_bgos_held",
+    "customText", "humanPrincipal", "_bgos_after", "_bgos_at", "_bgos_held",
 )
 
 
@@ -1027,23 +1029,35 @@ def _tap_header(card: int | None) -> str:
     return f"answered_card={card}" if card else "button reply"
 
 
-# What Hermes reads as the answer to a command approval or a slash confirm.
-_ANSWER_WORDS = (
-    "approve", "deny", "yes", "no", "ok", "confirm", "once", "always", "remember",
-    "cancel", "nevermind",
-)
-_ANSWER_COMMAND_RE = re.compile(
-    rf"\s*/+({'|'.join(_ANSWER_WORDS)})(?![\w-])", re.IGNORECASE)
-_UPDATE_ANSWER_RE = re.compile(
-    r"\s*([yn]|yes|no)\s*$|\s*/(approve|deny|yes|no)\b", re.IGNORECASE)
+# Yes and No as they go to Hermes. It gives these two commands to the update
+# question before anything else.
+_UPDATE_ANSWERS = {"y": "/approve", "yes": "/approve", "n": "/deny", "no": "/deny"}
 
 
-def _is_answer_command(text: str, command: str | None = None) -> bool:
-    """A command that answers whatever asks now. Read later it would answer
-    something else, a command approval for one."""
-    return (command or "").lower() in _ANSWER_WORDS or bool(
-        _ANSWER_COMMAND_RE.match(text)
-    )
+def _command_name(text: str) -> str | None:
+    """The command Hermes reads in a text (its MessageEvent.get_command). A
+    file path is none."""
+    found = re.match(r"\s*/([^\s/@]+)(@\S*)?(?!\S)", text)
+    return found[1].lower() if found else None
+
+
+def _as_words(event: Any) -> None:
+    """Make a held event plain words for good. Hermes takes a text for a command
+    or an answer by how it starts or by all of it, so behind a header line it
+    can be neither, however it is spelled."""
+    if getattr(event, "_bgos_words", False):
+        return
+    row = getattr(event, "raw_message", None)
+    header = "unnumbered"
+    if isinstance(row, dict) and "_bgos_after" in row:
+        header = _tap_header(_positive_int_or_none(row.get("messageId")))
+    elif isinstance(row, MessageEvent) and row.message_id:
+        header = f"message_id={row.message_id}"
+    if not event.text.startswith(f"[bgos {header}"):
+        event.text = f"[bgos {header}]\n{event.text}"
+    if event.message_type == getattr(_GatewayMessageType, "COMMAND", None):
+        event.message_type = _GatewayMessageType.TEXT
+    event._bgos_words = True
 
 
 def _update_author(data: dict, author: str | None) -> str | None:
@@ -1862,9 +1876,10 @@ class BGOSAdapter(BasePlatformAdapter):
         self._held_updates: dict[str, list[_HeldForUpdate]] = {}
         self._held_update_tasks: dict[str, asyncio.Task] = {}
         self._held_update_ids: set[tuple[int, int]] = set()
-        # Sessions whose answer is on its way: Hermes takes it in the
-        # background, and the question looks open until then.
-        self._update_answered: set[str] = set()
+        # Sessions whose answer is on its way, and until when that counts:
+        # Hermes takes it in the background, and the question looks open
+        # until then.
+        self._update_answered: dict[str, float] = {}
         self._newest_inbound_id: int = 0
         self._update_cards: dict[str, int | None] = {}  # per gateway session
         self._held_room_agent_tasks: dict[str, asyncio.Task] = {}
@@ -3098,7 +3113,7 @@ class BGOSAdapter(BasePlatformAdapter):
     async def _hand_over(
         self, event: Any, chat_id: Any, assistant_id: Any,
         *, tag_anchor: int | None = None,
-        update_reply: _PendingUpdate | None = None,
+        update_reply: _PendingUpdate | None = None, held: bool = False,
     ) -> None:
         """handle_message, as the agent the row was addressed to: the turn
         the gateway starts for it speaks as that agent (_TURN_SPEAKER).
@@ -3118,15 +3133,27 @@ class BGOSAdapter(BasePlatformAdapter):
         `tag_anchor` is the tag's own message id when its answer may quote
         it (no person's words or turn came first), else None. It is applied
         only when the tag goes in here; a held tag leaves the anchor of the
-        turn it waits behind alone, and is anchored when it is released."""
+        turn it waits behind alone, and is anchored when it is released.
+
+        `held` marks what an update question held (0.32.7), in this process
+        or an earlier one. This is the one way out for it, and it leaves as
+        words."""
+        if held:
+            _as_words(event)
         if update_reply is not None:
+            event.text = _UPDATE_ANSWERS.get(event.text.strip().lower(), event.text)
             event._bgos_update_reply = (update_reply, self._app_prompt(event))
-            self._update_answered.add(update_reply.session_key)
+            self._update_answered[update_reply.session_key] = (
+                self._clock() + _UPDATE_ANSWER_S
+            )
         elif getattr(event, "source", None) is not None:
             pending = self._pending_update(source=event.source)
-            if pending is not None:
-                self._hold_event_for_update(pending, event)
+            if pending is not None and not self._is_owner_command(event):
+                self._hold_for_update(pending, event, limited=not held)
                 return
+        rows = self._event_rows(event)
+        self._held_update_ids.difference_update(rows)
+        self._cursors.clear_pending_many(rows)
         row = getattr(event, "raw_message", None) or event
         if getattr(row, "sender_type", None) == "room_agent":
             if self._gateway_takes_no_new_turn():
@@ -3246,190 +3273,149 @@ class BGOSAdapter(BasePlatformAdapter):
             if self._held_room_agent_tasks.get(session_key) is asyncio.current_task():
                 self._held_room_agent_tasks.pop(session_key, None)
 
+    def _event_rows(self, event: Any) -> tuple[tuple[int, int], ...]:
+        """(agent, message id) of every message in a gateway event."""
+        row = getattr(event, "raw_message", None) or event
+        aid = _positive_int_or_none(getattr(row, "assistant_id", None))
+        if aid is None or not isinstance(row, MessageEvent):
+            return ()
+        return tuple((aid, mid) for mid in row.batch_ids or (row.message_id,) if mid)
+
+    def _is_owner_command(self, event: Any) -> bool:
+        """A live command of the pairing owner. An update question never holds
+        one, but /approve and the like only answer it when written for it."""
+        row = getattr(event, "raw_message", None)
+        if isinstance(row, dict):
+            writer = row.get("userId") if row.get("humanPrincipal", True) is True else None
+        else:
+            writer = getattr(row, "update_author", None)
+        return bool(writer) and writer == self.pairing_user_id and (
+            _command_name(event.text) not in (None, "approve", "deny", "yes", "no")
+        )
+
     def _hold_for_update(
-        self, session: _PendingUpdate, item: _HeldForUpdate, *, limited: bool = False,
+        self, session: _PendingUpdate, event: Any, *, limited: bool = False,
     ) -> None:
         """Keep one message or tap until the session's update question is
-        gone. The server still has a message: its id is recorded first, and
-        the poll of the next process reaches back to a record, so the cursor
-        can move on and the poll window with it. A tap is push only, so it is
-        kept on disk."""
-        session_key = session.session_key
-        held = self._held_updates.setdefault(session_key, [])
-        if limited and len(held) >= _HELD_UPDATE_MAX:
-            what = f"message {item.rows[0][1]}" if item.rows else "tap"
-            log.warning(
-                "%s dropped: %d already wait for the update question", what, len(held),
-            )
-            for aid, mid in item.rows:
-                self._dispatched_inbound_ids[(aid, mid)] = None
-                self._save_agent_cursor(aid, mid)
-                self._cursors.clear_pending(aid, mid)
-            return
-        for aid, mid in item.rows:
-            self._cursors.record_pending(aid, mid, held=True)
-            self._cursors.mark_held(aid, mid)
-            self._save_agent_cursor(aid, mid)
-        self._held_update_ids.update(item.rows)
-        insort(held, item, key=lambda i: i.order)
-        if item.tap is not None:
-            self._save_held_taps()
-        log.info("holding %s until the update question is gone", item.rows or "a tap")
-        task = self._held_update_tasks.get(session_key)
-        if task is None or task.done():
-            self._held_update_tasks[session_key] = asyncio.get_running_loop().create_task(
-                self._release_held_updates(session_key, session.turn_key),
-            )
-
-    def _hold_event_for_update(
-        self, session: _PendingUpdate, event: Any, *, joined: bool = False,
-    ) -> None:
-        """Keep an event already built for the gateway. `joined` words were
-        appended to somebody's answer, so that row's id is not theirs."""
+        gone. The server still has a message: its id is recorded, and the poll
+        of the next process reaches back to a record. A tap is push only, so
+        it is kept on disk."""
         row = getattr(event, "raw_message", None)
         tap = row if isinstance(row, dict) and "_bgos_after" in row else None
+        rows = self._event_rows(event)
         chat_id, assistant_id = self._event_speaker(event)
-        rows: tuple = ()
         if tap is not None:
-            chat_id = self._int_or_none(tap.get("chatId"))
             assistant_id = self._int_or_none(tap.get("assistantId"))
-        elif isinstance(row, MessageEvent) and not joined and assistant_id is not None:
-            ids = row.batch_ids or (row.message_id,)
-            rows = tuple((assistant_id, mid) for mid in ids if mid)
+        held = self._held_updates.setdefault(session.session_key, [])
+        if limited and len(held) >= _HELD_UPDATE_MAX:
+            log.warning(
+                "%s dropped: %d already wait for the update question",
+                f"message {rows[-1][1]}" if rows else "tap", len(held),
+            )
+            self._cursors.clear_pending_many(rows)
+            return
+        for aid, mid in rows:
+            self._cursors.record_held(aid, mid)
+            self._cursors.mark_held(aid, mid)
+        self._held_update_ids.update(rows)
         order = getattr(event, "_bgos_hold_order", None)
         if order is None:
             after = tap["_bgos_after"] if tap is not None else self._newest_inbound_id
-            order = (rows[-1][1], 0) if rows else (after, 1)
-            event._bgos_hold_order = order
-        if _is_answer_command(event.text):
-            header = f"message_id={rows[-1][1]}" if rows else "unnumbered"
-            if tap is not None:
-                header = _tap_header(_positive_int_or_none(tap.get("messageId")))
-            event.text = f"[bgos {header}]\n{event.text}"
-            if _GatewayMessageType is not None:
-                event.message_type = _GatewayMessageType.TEXT
-        writer = tap.get("userId") if tap is not None else getattr(
-            row, "update_author", None)
-        self._hold_for_update(session, _HeldForUpdate(
-            order, lambda: self._hand_over(event, chat_id, assistant_id), rows,
-            {**tap, "_bgos_held": True} if tap is not None and not joined else None,
-            None if joined else self._turn_question(session.turn_key, writer, event.text),
-        ))
+            order = event._bgos_hold_order = (rows[-1][1], 0) if rows else (after, 1)
+        insort(held, _HeldForUpdate(
+            order, event, chat_id, assistant_id, rows,
+            {**tap, "_bgos_held": True} if tap is not None else None,
+        ), key=lambda i: i.order)
+        if tap is not None:
+            self._save_held_taps()
+        log.info("holding %s until the update question is gone", rows or "a tap")
+        task = self._held_update_tasks.get(session.session_key)
+        if task is None or task.done():
+            self._held_update_tasks[session.session_key] = (
+                asyncio.get_running_loop().create_task(self._release_held_updates(session))
+            )
 
-    @staticmethod
-    def _turn_question(
-        turn_key: str | None, writer: str | None = "", text: str = "",
-    ) -> Any:
-        """The question (clarify) the running turn is stopped at, which the
-        next message answers. None for words that are no reply to it: a
-        command, or a row no person wrote."""
-        if writer is None or text.startswith("/"):
-            return None
+    def _held_must_wait(self, session: _PendingUpdate) -> bool:
+        """Hermes would take held words for an answer now, or refuse them: an
+        update question or a question of the running turn (clarify) is open,
+        Hermes drains or is paused, or a restart is committed."""
+        if (
+            self._intake_held()
+            or self._gateway_takes_no_new_turn()
+            or self._update_prompts().get(session.session_key)
+        ):
+            return True
         try:
-            asks = importlib.import_module("tools.clarify_gateway").get_pending_for_session(
-                turn_key, include_choice_prompts=True)
-            answered = getattr(asks, "event", None)
-            return None if answered is not None and answered.is_set() else asks
+            asks = importlib.import_module("tools.clarify_gateway").get_pending_for_session
+            return any(
+                asks(key, include_choice_prompts=True) is not None
+                for key in {session.session_key, session.turn_key} if key
+            )
         except Exception:
             log.debug("clarify questions unavailable", exc_info=True)
-            return None
+            return False
 
-    async def _hold_row_for_update(
-        self, data: dict, route: str, *, may_answer: bool, dedup: bool, released: bool,
-    ) -> bool:
-        """Hold a row before anything consumes it, if its session's update
-        question is open and the row is not the owner's answer. False lets it
-        go on: with no question open nothing is held back, also while rows
-        held earlier still wait for the running turn."""
-        session = self._pending_update(data.get("chat_id"), data.get("user_id"), route)
-        if session is None:
-            return False
-        text = str(data.get("text") or "")
-        command = data.get("message_type") == "slash_command"
-        aid = self._int_or_none(data.get("assistant_id"))
-        mid = self._int_or_none(data.get("message_id"))
-        author = _update_author(data, _batch_sender(data))
-        if may_answer and session.accepts(author, mid) and (
-            session.session_key not in self._update_answered
-            or _UPDATE_ANSWER_RE.match(text)
-            or (data.get("command_name") or "").lower() in ("approve", "deny", "yes", "no")
-        ):
-            return False  # the answer, or the same answer once more
-        if command:
-            if (data.get("command_name") or "").lower() in BRIDGE_LOCAL_COMMANDS:
-                return False  # answered here, never by the agent or the question
-        elif not text.strip() and not data.get("files"):
-            return False
-        if data.get("sender_type") == "room_agent" and (
-            _positive_int_or_none(data.get("sender_assistant_id")) in (None, aid)
-        ):
-            return False
-        if (
-            self._is_consumed_peer_wait_reply(data)
-            or await self._wait_for_consumed_peer_wait_reply_race(data)
-        ):
-            return False
-        rows = ((aid, mid),) if aid is not None and mid is not None else ()
-        if not released and dedup and self._held_update_ids.intersection(rows):
-            return True
-        self._hold_for_update(session, _HeldForUpdate(
-            (mid or self._newest_inbound_id, 0 if mid else 1),
-            lambda: self._handle_inbound(data, batchable=False, dedup=dedup, released=True),
-            rows, None,
-            # (A /retry replays older words: no reply either.)
-            None if command or not dedup else self._turn_question(
-                session.turn_key, author, text),
-        ), limited=not released)
-        return True
-
-    async def _release_held_updates(self, session_key: str, turn_key: str | None) -> None:
+    async def _release_held_updates(self, session: _PendingUpdate) -> None:
         """Hand one session's held messages and taps over, oldest first, once
         its update question is gone, however it ended. Each waits for the
-        running turn to end, as an agent's tag does: a message to a busy
-        session cuts its turn. Only a reply to the question that turn is
-        stopped at goes in before, or both would wait for each other. Should
-        the next update question open meanwhile, the rest waits for that one
-        too. New messages do not wait behind these."""
-        held = self._held_updates[session_key]
+        running turn to end, and for a person's words that still wait in the
+        text batch or are being taken, as an agent's tag does: a message to a
+        busy session cuts its turn. Should the next update question open
+        meanwhile, the rest waits for that one too. New messages do not wait
+        behind these."""
+        held = self._held_updates[session.session_key]
+        turn_key = session.turn_key
         try:
             while held:
-                if self._intake_held() or self._update_prompts().get(session_key):
-                    await asyncio.sleep(_HELD_TAG_POLL_S)
-                    continue
-                asks = self._turn_question(turn_key)
-                item = next(
-                    (i for i in held if asks is not None and i.asked is asks), None)
-                if item is None:
-                    if self._person_handovers.get(turn_key) or (
+                item = held[0]
+                if (
+                    self._held_must_wait(session)
+                    or self._person_handovers.get(turn_key)
+                    or any(chat == item.chat_id for chat, _ in self._pending_text_batches)
+                    or (
                         self._voice_turn_active(turn_key) is True
                         # A lock its finished turn left behind: Hermes clears
                         # it when the next message comes in, so send one.
                         and not self._session_lock_is_dead(turn_key)
-                    ):
-                        await asyncio.sleep(_HELD_TAG_POLL_S)
-                        continue
-                    item = held[0]
-                held.remove(item)
-                sent = False
+                    )
+                ):
+                    await asyncio.sleep(_HELD_TAG_POLL_S)
+                    continue
+                held.pop(0)
+                row = getattr(item.event, "raw_message", None)
                 try:
-                    await item.send()
-                    sent = True
+                    if (
+                        item.assistant_id is not None
+                        and self._state.get_route(item.assistant_id) is None
+                    ):
+                        log.warning(
+                            "held %s: its agent left this pairing", item.rows or "tap")
+                        self._forget_held_rows(item.rows)
+                    else:
+                        await self._hand_over(
+                            item.event, item.chat_id, item.assistant_id, held=True,
+                            tag_anchor=(
+                                row.message_id
+                                if getattr(row, "sender_type", None) == "room_agent"
+                                else None
+                            ),
+                        )
                 except Exception:
                     log.exception("handing over held %s failed", item.rows or "tap")
-                waiting = {row for i in held for row in i.rows}
-                for row in set(item.rows) - waiting:
-                    self._held_update_ids.discard(row)
-                    if sent and row not in self._dropped_unknown:
-                        self._cursors.clear_pending(*row)
-                    elif not sent:
-                        self._cursors.release_held(*row)
                 if item.tap is not None:
                     self._save_held_taps()
         finally:
-            if not held and self._held_updates.get(session_key) is held:
-                self._held_updates.pop(session_key, None)
-            if self._held_update_tasks.get(session_key) is asyncio.current_task():
-                self._held_update_tasks.pop(session_key, None)
+            if not held and self._held_updates.get(session.session_key) is held:
+                self._held_updates.pop(session.session_key, None)
+            if self._held_update_tasks.get(session.session_key) is asyncio.current_task():
+                self._held_update_tasks.pop(session.session_key, None)
+
+    def _forget_held_rows(self, rows: Any) -> None:
+        """Drop them from memory. Their records stay, so a poll fetches them."""
+        for row in tuple(rows):
+            self._held_update_ids.discard(row)
+            self._cursors.release_held(*row)
+            self._dispatched_inbound_ids.pop(row, None)
 
     def _session_lock_is_dead(self, turn_key: str | None) -> bool:
         """Hermes's own test for a session lock whose turn has ended."""
@@ -3443,10 +3429,7 @@ class BGOSAdapter(BasePlatformAdapter):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for row in self._held_update_ids:
-            self._cursors.release_held(*row)
-            self._dispatched_inbound_ids.pop(row, None)
-        self._held_update_ids.clear()
+        self._forget_held_rows(self._held_update_ids)
         self._held_updates.clear()
         self._held_update_tasks.clear()
         self._update_answered.clear()
@@ -3488,51 +3471,66 @@ class BGOSAdapter(BasePlatformAdapter):
         if not isinstance(taps, list):
             return
         waiting = [{**tap, "_bgos_held": True} for tap in self._waiting_taps()]
-        loaded = [
-            {**{k: tap[k] for k in _TAP_FIELDS if k in tap}, "_bgos_held": True}
-            for tap in taps
-            if isinstance(tap, dict) and isinstance(tap.get("_bgos_after"), int)
-        ]
-        self._held_interactions = [
-            ("click", tap, tap["_bgos_after"]) for tap in loaded if tap not in waiting
-        ] + self._held_interactions
+        now = self._wall_clock()
+        expired = 0
+        for tap in taps:
+            if not isinstance(tap, dict) or not isinstance(tap.get("_bgos_after"), int):
+                continue
+            tap = {**{k: tap[k] for k in _TAP_FIELDS if k in tap}, "_bgos_held": True}
+            at = tap.get("_bgos_at")
+            if not isinstance(at, (int, float)) or now - at > PENDING_TOMBSTONE_SECONDS:
+                log.warning("held tap on message %s given up: older than a day",
+                            tap.get("messageId"))
+                expired += 1
+            elif tap not in waiting:
+                self._held_interactions.append(("click", tap, tap["_bgos_after"]))
+        # Saved session by session, delivered by place.
+        self._held_interactions.sort(key=lambda held: held[2])
+        if expired:
+            self._save_held_taps()
 
     def set_message_handler(self, handler: Callable) -> None:
         """Check again at gateway intake, after any session queue or merge."""
         @wraps(handler)
         async def guarded(event: Any) -> Any:
-            pending = self._pending_update(source=getattr(event, "source", None))
+            source = getattr(event, "source", None)
+            session = self._pending_update(source=source)
             reply = getattr(event, "_bgos_update_reply", None)
-            if reply is not None and reply != (pending, self._app_prompt(event)):
-                # A stale or changed answer must not become ordinary chat.
-                # Words a busy gateway appended to it are not part of it.
-                answer = reply[1][0]
-                extra = event.text[len(answer):].strip()
-                if not event.text.startswith(answer) or not (
-                    extra or getattr(event, "media_urls", None)
+            if reply is not None:
+                self._update_answered.pop(reply[0].session_key, None)
+                # A stale or changed answer must not become ordinary chat, or
+                # approve something else. A command is no answer: it runs.
+                if reply != (session, self._app_prompt(event)) and not (
+                    reply[1][0] == event.text and self._is_owner_command(event)
                 ):
                     return None
-                event = copy.copy(event)
-                event.text, event._bgos_update_reply = extra, None
-                if pending is not None:
-                    self._hold_event_for_update(pending, event, joined=True)
-                    return None
-            elif reply is None and pending is not None:
+                return await handler(event)
+            if session is None and getattr(event, "_bgos_words", False):
+                # Held words must not meet a question or a drain here either.
+                session = self._update_session(source=source)
+                if session is not None and not self._held_must_wait(session):
+                    session = None
+            if session is not None and not self._is_owner_command(event):
                 # A queued chat row must never answer a newly opened prompt.
-                self._hold_event_for_update(pending, event)
+                self._hold_for_update(session, event)
                 return None
             return await handler(event)
 
-        @wraps(handler)
-        async def answered(event: Any) -> Any:
-            reply = getattr(event, "_bgos_update_reply", None)
-            try:
-                return await guarded(event)
-            finally:
-                if reply is not None:
-                    self._update_answered.discard(reply[0].session_key)
+        super().set_message_handler(guarded)
 
-        super().set_message_handler(answered)
+    def set_busy_session_handler(self, handler: Callable | None) -> None:
+        """An answer to the update question goes straight to the gateway when a
+        turn runs, past the busy handler, which is for the turn's own
+        messages."""
+        async def answer_first(event: Any, session_key: str) -> bool:
+            if getattr(event, "_bgos_update_reply", None) is None:
+                return bool(handler and await handler(event, session_key))
+            said, _ttl = self._unwrap_ephemeral(await self._message_handler(event))
+            if said:
+                await self._send_with_retry(chat_id=event.source.chat_id, content=said)
+            return True
+
+        super().set_busy_session_handler(answer_first)
 
     async def handle_message(self, event: Any) -> None:
         """Every turn speaks as the agent its event names (0.32.3): the BGOS
@@ -3612,7 +3610,7 @@ class BGOSAdapter(BasePlatformAdapter):
                     return True
             except Exception:
                 log.debug("paused_reply failed", exc_info=True)
-        runner = getattr(self, "gateway_runner", None)
+        runner = self._update_runner()
         return any(
             getattr(runner, flag, False) is True
             for flag in ("_external_drain_active", "_draining")
@@ -6780,6 +6778,7 @@ class BGOSAdapter(BasePlatformAdapter):
         # 0: no card. If this post fails Hermes asks in plain text, and the
         # Yes of an older card must not answer that.
         self._update_cards[session_key or str(chat_key)] = 0
+        self._update_answered.pop(session_key or str(chat_key), None)
         if self._chat_style_for(chat_key) == EVERYTHING:
             resp = await self._api.post_message(
                 chat_id=chat_key,
@@ -6841,7 +6840,6 @@ class BGOSAdapter(BasePlatformAdapter):
 
     async def _handle_inbound(
         self, data: dict, *, batchable: bool = True, dedup: bool = True,
-        released: bool = False,
     ) -> None:
         """Translate a WS inbound_message payload into a Hermes MessageEvent
         and hand it to `self.handle_message`. Drops events for unknown
@@ -6863,9 +6861,6 @@ class BGOSAdapter(BasePlatformAdapter):
         Bridge-local slash commands (`/new`, `/retry`, `/status`, `/quiet`) are
         intercepted here and handled adapter-side — they never reach the
         Hermes agent. Everything else flows through `handle_message`.
-
-        `released=True` marks a row an update question held (0.32.7): it is
-        handed over now, and is never an answer.
 
         `batchable=False` disables the adaptive text-batching path — used by
         backfill replay (history isn't "user typing fast", it's historical)
@@ -6996,26 +6991,15 @@ class BGOSAdapter(BasePlatformAdapter):
                     "dropping room_agent row message_id=%s: no text yet", msg_id,
                 )
                 return
-        # An open update question (0.32.7). Before the row is consumed: the
-        # persisted cursor is the acknowledgement (a held row's record replaces
-        # it). A row with a record waited
-        # before a restart, so it was sent before any question asked now.
-        if dedup and not released and _held_key in self._held_update_ids:
+        # An update question (0.32.7) holds this row below (_hand_over), or held
+        # it before a restart. A row with a record waited before that, so it was
+        # sent before any question asked now.
+        if dedup and _held_key in self._held_update_ids:
             return
-        late = released or self._cursors.has_record(*_held_key)
-        may_answer = dedup and not late and not data.get("files")
-        if (
-            (not dedup or _held_key not in self._dispatched_inbound_ids)
-            and await self._hold_row_for_update(
-                data, route, may_answer=may_answer, dedup=dedup, released=released,
-            )
-        ):
-            return
-        late = late and _is_answer_command(
-            str(data.get("text") or ""), data.get("command_name"))
-        if late:
-            # Words by now: the header below keeps them from being a command.
-            data = {**data, "message_type": "standard", "command_name": None}
+        was_held = dedup and self._cursors.was_held(*_held_key)
+        may_answer = (
+            dedup and not data.get("files") and not self._cursors.has_record(*_held_key)
+        )
         if dedup and isinstance(msg_id, int):
             dedup_key = (self._int_or_none(assistant_id), msg_id)
             if dedup_key in self._dispatched_inbound_ids:
@@ -7030,12 +7014,19 @@ class BGOSAdapter(BasePlatformAdapter):
             self._dispatched_inbound_ids[dedup_key] = None
             while len(self._dispatched_inbound_ids) > _DISPATCHED_IDS_CAP:
                 self._dispatched_inbound_ids.popitem(last=False)
+        waits = was_held or self._update_holds(data, route, may_answer)
+        if waits:
+            batchable = False
         if isinstance(msg_id, int):
+            if waits and aid_int is not None:
+                # Recorded first: the cursor is the acknowledgement. A record
+                # of a row that is dropped below goes with the next poll.
+                self._cursors.record_held(aid_int, msg_id)
             self._save_agent_cursor(assistant_id, msg_id)
             # Consumed: release the hold a pending record of it had. After the
             # cursor save, so a crash between the two re-fetches the row instead
             # of losing it.
-            if aid_int is not None:
+            if aid_int is not None and not waits:
                 self._cursors.clear_pending(aid_int, msg_id)
 
         # ANOTHER AGENT'S GROUP ROW (0.32.3). Consumed above either way. The
@@ -7114,7 +7105,7 @@ class BGOSAdapter(BasePlatformAdapter):
 
         # Bridge-local intercept (Task 9): slash_command messages whose
         # command name is in BRIDGE_LOCAL_COMMANDS are handled by the adapter.
-        if data.get("message_type") == "slash_command":
+        if data.get("message_type") == "slash_command" and not was_held:
             command_name = (data.get("command_name") or "").lower()
             if command_name in BRIDGE_LOCAL_COMMANDS:
                 await self._flush_pending_text((inbound_chat_id, aid_int))
@@ -7122,14 +7113,8 @@ class BGOSAdapter(BasePlatformAdapter):
                 return
 
         event = MessageEvent.from_ws(data, agent_route=route)
-        pending = self._pending_update(event.chat_id, event.user_id, route)
-        if pending and not (
-            may_answer and pending.accepts(event.update_author, event.message_id)
-        ):
-            # A room shares a session. Even a slash command or a retry would
-            # be consumed as the answer before the gateway runs the command.
-            # The question opened just now: _hand_over holds the event.
-            pending = None
+        # The question this row answers. Any other row _hand_over holds.
+        pending = self._update_answered_by(data, route, may_answer)
         tag_anchor: int | None = None
         if from_room_agent:
             # The tag skips the batch: a person's words still waiting in it
@@ -7200,7 +7185,7 @@ class BGOSAdapter(BasePlatformAdapter):
         # Hermes checks the leading slash even on standard rows. Pending
         # update prompts also consume the literal reply, before model dispatch.
         scheduled_wake = _is_scheduled_wake(data)
-        gateway_input = not late and (
+        gateway_input = (
             event.message_type == "slash_command"
             or (event.text or "").startswith("/")
             or pending is not None
@@ -7229,7 +7214,6 @@ class BGOSAdapter(BasePlatformAdapter):
         if (
             agent_visible_text
             and not gateway_input
-            and not late  # /retry would send it as a live command
             and not from_room_agent
             and not scheduled_wake  # /retry replays text without its origin
         ):
@@ -7265,7 +7249,7 @@ class BGOSAdapter(BasePlatformAdapter):
                 event.text = agent_visible_text
                 await self._hand_over(
                     event, event.chat_id, aid_int, tag_anchor=tag_anchor,
-                    update_reply=pending,
+                    update_reply=pending, held=was_held,
                 )
                 return
             self._stamp_source_profile(source, route)
@@ -7345,13 +7329,13 @@ class BGOSAdapter(BasePlatformAdapter):
                     set_origin("kanban_wake")
             await self._hand_over(
                 gateway_event, event.chat_id, aid_int, tag_anchor=tag_anchor,
-                update_reply=pending,
+                update_reply=pending, held=was_held,
             )
         else:
             event.text = agent_visible_text
             await self._hand_over(
                 event, event.chat_id, aid_int, tag_anchor=tag_anchor,
-                update_reply=pending,
+                update_reply=pending, held=was_held,
             )
 
     def _update_runner(self) -> Any:
@@ -7365,31 +7349,65 @@ class BGOSAdapter(BasePlatformAdapter):
     def _update_prompts(self) -> dict:
         return getattr(self._update_runner(), "_update_prompt_pending", None) or {}
 
-    def _pending_update(
-        self, chat_id: Any = None, user_id: Any = None, route: str | None = None,
-        *, source: Any = None,
-    ) -> _PendingUpdate | None:
+    def _pending_update(self, *args: Any, source: Any = None) -> _PendingUpdate | None:
         """The session, if its update question is open."""
-        runner = self._update_runner()
         pending = self._update_prompts()
         if not pending:
             self._update_answered.clear()
             return None
+        session = self._update_session(*args, source=source)
+        return session if session and pending.get(session.session_key) else None
+
+    def _update_session(
+        self, chat_id: Any = None, user_id: Any = None, route: str | None = None,
+        *, source: Any = None,
+    ) -> _PendingUpdate | None:
         try:
             if source is None:
                 source = self.build_source(
                     chat_id=str(chat_id), user_id=str(user_id) if user_id else None,
                 )
                 self._stamp_source_profile(source, route)
-            key = runner._session_key_for_source(source)
-            if not pending.get(key):
-                return None
+            key = self._update_runner()._session_key_for_source(source)
             return _PendingUpdate(
                 key, self.pairing_user_id, self._update_cards.get(key),
                 self._voice_session_key(source),
             )
         except AttributeError:
             return None
+
+    def _update_answered_by(
+        self, data: dict, route: str, may_answer: bool,
+    ) -> _PendingUpdate | None:
+        """The open update question this row goes to: every row the owner wrote
+        since it was asked. While an answer is on its way, only their commands
+        and the same Yes or No once more."""
+        session = self._pending_update(data.get("chat_id"), data.get("user_id"), route)
+        text = str(data.get("text") or "")
+        if (
+            session is None or not may_answer
+            or not session.accepts(
+                _update_author(data, _batch_sender(data)),
+                self._int_or_none(data.get("message_id")))
+            or (
+                self._update_answered.get(session.session_key, 0) > self._clock()
+                and _command_name(text) is None
+                and text.strip().lower() not in _UPDATE_ANSWERS
+            )
+        ):
+            return None
+        return session
+
+    def _update_holds(self, data: dict, route: str, may_answer: bool) -> bool:
+        """Will an open update question hold this row?"""
+        command = (data.get("command_name") or "").lower()
+        return (
+            self._pending_update(
+                data.get("chat_id"), data.get("user_id"), route) is not None
+            and self._update_answered_by(data, route, may_answer) is None
+            and not (data.get("message_type") == "slash_command"
+                     and command in BRIDGE_LOCAL_COMMANDS)
+        )
 
     @staticmethod
     def _batch_key(event: MessageEvent) -> tuple:
@@ -7983,7 +8001,8 @@ class BGOSAdapter(BasePlatformAdapter):
         # Its place among the messages, should an update question hold it. A
         # tap that has one was here before, and waited in between.
         first_time = "_bgos_after" not in data
-        data = {"_bgos_after": self._newest_inbound_id, **data}
+        data = {"_bgos_after": self._newest_inbound_id, "_bgos_at": self._wall_clock(),
+                **data}
         assistant_id = data.get("assistantId")
         if assistant_id is None:
             log.debug("inbound_click missing assistantId: %s", data)
@@ -8097,37 +8116,29 @@ class BGOSAdapter(BasePlatformAdapter):
         pending = self._pending_update(chat_id, user_id, route)
         choice = callback_data in ("update_prompt:y", "update_prompt:n")
         was_held = "_bgos_held" in data
-        answers = (
-            pending is not None
-            and not was_held
-            and pending.accepts(user_id)
-            and data.get("humanPrincipal", True) is True
-            # On the question's own card. Yes and No also when it is unknown.
-            and (choice if pending.card is None
-                 else pending.card == self._int_or_none(message_id))
+        owner_taps = pending is not None and not was_held and pending.accepts(user_id) and (
+            data.get("humanPrincipal", True) is True
+        )
+        # On the question's own card. Yes and No also when it is unknown.
+        answers = owner_taps and (
+            choice if pending.card is None
+            else pending.card == self._int_or_none(message_id)
         )
         if choice:
             if not answers:
+                if owner_taps:
+                    await self._say_question_is_old(chat_id)
                 return
             text = callback_data[-1]
         if not text.strip():
             return
-        if pending is not None and not answers:
-            # Another card, or another person: it waits like a message.
-            data = {**data, "_bgos_held": True}
-            self._hold_for_update(pending, _HeldForUpdate(
-                (data["_bgos_after"], 1),
-                lambda: self._handle_inbound_click(data), tap=data,
-                asked=self._turn_question(pending.turn_key, user_id, text),
-            ), limited=not was_held)
-            return
+        if not answers:
+            pending = None  # _hand_over holds it, like a message
 
         # A tap carries the card's ID. Keep it for correlation without
         # presenting it as a new message from the person who answered.
         message_id = _positive_int_or_none(message_id)
-        if not pending and (
-            not text.startswith("/") or (was_held and _is_answer_command(text))
-        ):
+        if not pending and not text.startswith("/"):
             text = f"[bgos {_tap_header(message_id)}]\n{text}"
         if _GatewayMessageEvent is not None and _GatewayMessageType is not None:
             try:
@@ -8166,8 +8177,19 @@ class BGOSAdapter(BasePlatformAdapter):
             )
         await self._hand_over(
             event, click_chat_key, self._int_or_none(assistant_id),
-            update_reply=pending,
+            update_reply=pending, held=was_held,
         )
+
+    async def _say_question_is_old(self, chat_id: Any) -> None:
+        try:
+            await self._api.post_message(
+                chat_id=chat_id,
+                text="This question is no longer open. Please answer the newest one.",
+                sender="assistant",
+                message_type="standard",
+            )
+        except Exception:
+            log.warning("could not say that an update question is old", exc_info=True)
 
     def _on_reconnect(self, last_message_id: int) -> None:
         """Called by BgosWs after a successful reconnect. Schedules a REST

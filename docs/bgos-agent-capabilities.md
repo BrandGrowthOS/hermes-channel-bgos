@@ -176,7 +176,7 @@ Two kinds:
 Adapter intercepts these before `handle_message` is called. Agent never sees them.
 
 **Native** (agent's own slash commands):
-- The adapter forwards command rows and any body starting with `/` unchanged, outside text batches. Replies to a pending `/update` prompt also stay plain so the gateway can read the answer. One exception: an `/approve`, `/deny` or other confirm command that had to wait for an update question arrives as words below a `[bgos ...]` header, and approves nothing.
+- The adapter forwards command rows and any body starting with `/` unchanged, outside text batches. Replies to a pending `/update` prompt also stay plain so the gateway can read the answer. One exception: whatever had to wait for an update question arrives as words below a `[bgos ...]` header, commands too, and runs, answers or approves nothing.
 - Message arrives with `message_type='slash_command'` + `command_name` + `command_args` fields parsed out.
 
 **Agents should:** declare their native slash-command catalog at plugin connect time via `PUT /integrations/assistants/:id/commands` (shape: `[{command, description, scope: "all"}, ...]`). The BGOS frontend's slash picker reads this and auto-suggests.
@@ -561,7 +561,7 @@ Hermes agents learn about BGOS via a `PLATFORM_HINTS` entry in `agent/prompt_bui
 - **In-place approval bubble edits**, clicking an approval button replaces the buttons with `✅ Approved once by <user>` (or `🔒 Approved permanently` / `❌ Denied` etc.). Bypasses the 1.5s edit throttle so the resolution lands immediately.
 - **Per-user callback authorization**, same gate as inbound text. Fail-closed; operators set `BGOS_ALLOW_ALL_USERS=true` or `BGOS_ALLOWED_USERS=<csv>`.
 - **`send_slash_confirm` 3-button UI**, Approve Once / Always 🔒 / Cancel for slash commands that need explicit ack (current caller: `/reload-mcp`). Callback `sc:<choice>:<confirm_id>`.
-- **`send_update_prompt`**, only the pairing owner can answer. The buttons send `y` and `n`. While an update prompt is pending, the gateway treats input in that session as an answer. The adapter therefore holds messages from other people, messages without a verified writer, files and taps on other cards, and hands them to the agent in order once the prompt is gone (at most 25 per session).
+- **`send_update_prompt`**, only the pairing owner can answer. The buttons and a typed yes or no go to Hermes as `/approve` and `/deny`, which it gives to this question first. While an update prompt is pending, the gateway treats input in that session as an answer. The adapter therefore holds messages from other people, messages without a verified writer, files and taps on other cards, and hands them to the agent as plain words, in order, once the prompt is gone (at most 25 per session). The owner's own commands are never held.
 - **Long-message splitting**, auto-chunked at ~10K chars with `(i/N)` continuation suffixes; buttons + reply-to attach to chunk 1 only.
 - **`format_message` MDv2 escape stripping**, Telegram-tuned prompt-emitted escapes (`\,` `\!` `\.` etc.) cleaned; CommonMark escapes (`\*` `\_` `\[` `\(`) preserved.
 - **`send_multiple_images`**, up to 10 images into a single multi-file POST.
