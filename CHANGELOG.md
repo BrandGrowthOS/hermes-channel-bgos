@@ -2,6 +2,16 @@
 
 Older releases are described in the README sections named after their version.
 
+## 0.32.7 (unreleased)
+
+- A message sent while a gateway update question waits is kept and answered later. Before, a message from anyone but the pairing owner was dropped until the question was gone (up to 30 minutes). Now it is held and handed to the agent once, in order, after the question is answered, declined or times out. Each waits for the turn before it to end, so none cuts another one short. If the next question opens first, the rest waits for that one too.
+- A held message is never the answer, whoever wrote it. Only the owner's typed message, and the owner's tap or custom text on the question's own card, answer it. A file, a `/retry`, or a tap on another card is held, also from the owner.
+- What the owner writes right after an answer is kept as well. Before, it was lost when Hermes had not read the answer yet.
+- A held `/approve` or `/deny` reaches the agent as words, so it cannot approve a command that asks later. Other held commands run when they are handed over. Once the question is gone, new commands and replies to a question of the running turn go in at once.
+- Only the session that was asked waits. Other chats, and other agents with a session of their own, go on. `/new`, `/status` and `/quiet` are still answered at once.
+- On a restart a held message is not lost. It is not acknowledged: its agent's cursor is not moved for it and its id is kept in `bgos_pending_unknown.json`, so the next process fetches it again. That record lasts one hour and 50 records are kept. A held tap is push only, so it is kept in `bgos_held_taps.json` until it is handed over.
+- At most 25 messages and taps wait per session. A newer one past that is dropped and logged as a warning.
+
 ## 0.32.6 (unreleased)
 
 - Federated rows stay separate from local messages. Unnumbered text with an invisible prefix can no longer imitate a message header.
